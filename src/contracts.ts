@@ -19,6 +19,8 @@ export interface Artifact {
   readonly filename: string;
   readonly integrity: string;
   readonly shasum: string;
+  /** Commit the release tag points at instead of the release commit, when the shipped artifact is a Git commit. */
+  readonly commit?: string;
 }
 export interface PackageManifest extends ReleaseIdentity {
   repository?: { url?: string };
@@ -46,12 +48,14 @@ export interface ReleaseState extends ReleaseIdentity {
   readonly remote: string;
   readonly initialCommit: string;
   readonly verificationOptions: VerificationOptions;
+  readonly registry?: false;
   readonly phase: string;
   readonly activeStep?: string;
   readonly preparedTree?: string;
   readonly releaseCommit?: string;
   readonly artifact?: Artifact;
   readonly nextCommit?: string;
+  readonly floatingTags?: readonly string[];
   readonly verification?: Verification | "failed";
   readonly error?: string;
   readonly failedStep?: string;
@@ -71,6 +75,8 @@ export interface ArtifactContext extends HookContext {
   readonly archive: string;
   readonly consumer: string;
 }
+/** A floating tag moved to each release: `major` is `vX`, `minor` is `vX.Y`. */
+export type FloatingTag = "major" | "minor";
 export type ChangelogFormat = "intridea" | "keep-a-changelog";
 export interface ReleaseConfig extends Partial<ReleaseServices> {
   readonly hooks?: LifecycleHooks;
@@ -79,6 +85,9 @@ export interface ReleaseConfig extends Partial<ReleaseServices> {
   readonly branch?: string;
   readonly remote?: string;
   readonly timezone?: string;
+  readonly versionReferences?: Readonly<Record<string, readonly RegExp[]>>;
+  readonly releaseReferences?: Readonly<Record<string, readonly RegExp[]>>;
+  readonly floatingTags?: readonly FloatingTag[];
   readonly prepare?: (context: HookContext) => Promise<void>;
   readonly next?: (context: HookContext) => Promise<void>;
 }
@@ -112,10 +121,18 @@ export interface ReleaseRepository {
   nextIteration(releaseCommit: string, nextVersion: string): Promise<{ readonly commit: string; readonly tree: string } | null>;
   tag(version: string, commit?: string): Promise<void>;
   bundle(path: string, version: string): Promise<void>;
-  push(commit: string, version?: string): Promise<void>;
+  push(commit: string, version?: string, tagCommit?: string): Promise<void>;
   verifyTag(version: string, commit: string): Promise<void>;
+  floatingTags?(version: string, commit: string, kinds: readonly FloatingTag[]): Promise<readonly string[]>;
+  verifyFloatingTags?(version: string, tags: readonly string[]): Promise<void>;
+}
+export interface ProjectContext {
+  readonly cwd: string;
+  readonly run: Command;
+  readonly env: Environment;
 }
 export interface PackageProject {
+  bind?(context: ProjectContext): PackageProject;
   read(): Promise<PackageManifest>;
   setVersion(version: string): Promise<void>;
   lockfile(manifest: PackageManifest): Promise<Lockfile | null>;
@@ -155,13 +172,13 @@ export interface RegistryVerifier {
 export interface ReleaseServices {
   readonly repository: ReleaseRepository;
   readonly project: PackageProject;
-  readonly publisher: PackagePublisher;
+  readonly publisher: PackagePublisher | null;
   readonly changelog: Changelog | null;
   readonly versions: VersionPolicy;
   readonly host: ReleaseHost | null;
   readonly validator: ReleaseValidator;
   readonly store: ReleaseStore;
-  readonly verifier: RegistryVerifier;
+  readonly verifier: RegistryVerifier | null;
 }
 export interface VerifyOptions extends ReleaseOptions {
   readonly services?: Partial<ReleaseServices>;

@@ -3,7 +3,7 @@ import {
   PublishArtifact, release, ReleaseWorkflow,
   LocalExecutionProvider, prepare,
   SemanticReleaseWorkflow, AnalyzeSemanticRelease, InitializeSemanticRelease, KeepAChangelog, IntrideaChangelog, HookValidator,
-  LifecycleHooks, MarkdownSection, GeneratedChangelog,
+  LifecycleHooks, MarkdownSection, GeneratedChangelog, ZipArchive, GitHubAction, actionEntryPoints, buildCommitMessage,
 } from "../../src/index.js";
 import type {
   Step, BuiltRelease, ReleaseOptions, Changelog, PackagePublisher, ReleaseValidator, VersionPolicy,
@@ -178,4 +178,53 @@ export function serviceContracts(
   validator: ReleaseValidator, store: ReleaseStore, verifier: RegistryVerifier,
 ): ReleaseServices {
   return { repository, project, publisher, host, validator, store, verifier, changelog: new Notes(), versions: new Versions() };
+}
+new ReleaseWorkflow({ publisher: null });
+new SemanticReleaseWorkflow({ publisher: null });
+export function optionalRegistryContract(input: BuiltRelease, services: ReleaseServices) {
+  input.state.registry satisfies false | undefined;
+  // @ts-expect-error A release without a registry has no publisher to call.
+  void services.publisher.publish("archive.tgz");
+  // @ts-expect-error A release without a registry has no visibility verifier.
+  void services.verifier.verify(input.state, input.state.verificationOptions, input.runtime.log);
+  return services.publisher?.view(input.state.name, input.state.version);
+}
+new ReleaseWorkflow({
+  versionReferences: { "public/manifest.json": [/"version": "(?<version>\d+\.\d+\.\d+)"/u] },
+  releaseReferences: { "README.md": [/example@(?<version>\d+\.\d+\.\d+)/u], "docs/**/*.md": [/@v(?<version>\S+)/u] },
+});
+new SemanticReleaseWorkflow({ versionReferences: { "public/manifest.json": [/"version": "(?<version>[^"]+)"/u] } });
+// @ts-expect-error References map paths to arrays of regular expressions, not replacement text.
+new ReleaseWorkflow({ versionReferences: { "README.md": "1.0.0" } });
+// @ts-expect-error Reference patterns are regular expressions, not strings.
+new ReleaseWorkflow({ releaseReferences: { "README.md": ["@(?<version>.+)"] } });
+new ReleaseWorkflow({
+  project: new ZipArchive({ build: ["npm", "run", "build"], directory: "build", name: "example-extension" }),
+  publisher: null,
+});
+new ZipArchive().bind({ cwd: ".", run: async () => "", env: {} }) satisfies PackageProject;
+// @ts-expect-error Builds run an argument array without a shell.
+new ZipArchive({ build: "npm run build" });
+new ReleaseWorkflow({ project: new GitHubAction({ build: ["npm", "run", "build"], output: ["dist"], name: "example-action" }), publisher: null });
+new GitHubAction().bind({ cwd: ".", run: async () => "", env: {} }) satisfies PackageProject;
+export async function actionContracts(action: GitHubAction, artifact: BuiltRelease["state"]["artifact"]) {
+  const build = await action.commit("1.0.0");
+  build.commit satisfies string;
+  artifact.commit satisfies string | undefined;
+  actionEntryPoints("runs:\n  using: node24\n  main: dist/index.js\n") satisfies string[];
+  buildCommitMessage("1.0.0") satisfies string;
+  // @ts-expect-error Build output is a list of paths.
+  new GitHubAction({ output: "dist" });
+}
+new ReleaseWorkflow({ floatingTags: ["major", "minor"] });
+new SemanticReleaseWorkflow({ floatingTags: ["major"] });
+// @ts-expect-error Floating tags are major or minor version tags only.
+new ReleaseWorkflow({ floatingTags: ["patch"] });
+// @ts-expect-error Floating tags are a list.
+new ReleaseWorkflow({ floatingTags: "major" });
+export async function floatingContracts(repository: ReleaseRepository, input: BuiltRelease) {
+  input.state.floatingTags satisfies readonly string[] | undefined;
+  // @ts-expect-error Custom repositories may not implement floating tags.
+  await repository.floatingTags("1.0.0", "a".repeat(40), ["major"]);
+  return repository.floatingTags?.("1.0.0", "a".repeat(40), ["major", "minor"]);
 }

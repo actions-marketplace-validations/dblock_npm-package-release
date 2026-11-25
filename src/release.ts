@@ -3,6 +3,8 @@ import process from "node:process";
 import { command } from "./command.js";
 import { Git } from "./git.js";
 import { NpmPackage } from "./package.js";
+import { ZipArchive } from "./zip.js";
+import { GitHubAction } from "./action.js";
 import { Workflow } from "./workflow.js";
 import { lifecycleOptions } from "./lifecycle.js";
 import { currentExecutionProvider } from "./execution.js";
@@ -14,8 +16,8 @@ import {
 } from "./services.js";
 import {
   InitializeRelease, PrepareRelease, ValidateRelease, CommitRelease, BuildArtifact, PublishArtifact,
-  PushRelease, CreateHostedRelease, PrepareNextVersion, VerifyRelease, ReleaseObserver,
-  artifactDirectory, scopedCommand, verifyRetained,
+  PushRelease, CreateHostedRelease, MoveFloatingTags, PrepareNextVersion, VerifyRelease, ReleaseObserver,
+  artifactDirectory, floatingTagOptions, referenceOptions, scopedCommand, validateDestinations, verifyRetained,
 } from "./steps.js";
 import type { BuiltRelease, PreparedRelease } from "./steps.js";
 
@@ -23,8 +25,10 @@ export function prepareRelease(workflow: Workflow<ReleaseOptions, PreparedReleas
   return workflow.then(new ValidateRelease()).then(new CommitRelease()).then(new BuildArtifact());
 }
 
-export function finishRelease(workflow: Workflow<ReleaseOptions, BuiltRelease>, nextDevelopment = true): Workflow<ReleaseOptions, ReleaseState> {
-  const hosted = workflow.then(new PublishArtifact()).then(new PushRelease()).then(new CreateHostedRelease());
+export function finishRelease(workflow: Workflow<ReleaseOptions, BuiltRelease>, nextDevelopment = true,
+  floatingTags = false): Workflow<ReleaseOptions, ReleaseState> {
+  const created = workflow.then(new PublishArtifact()).then(new PushRelease()).then(new CreateHostedRelease());
+  const hosted = floatingTags ? created.then(new MoveFloatingTags()) : created;
   return nextDevelopment ? hosted.then(new PrepareNextVersion()).then(new VerifyRelease()) : hosted.then(new VerifyRelease());
 }
 
@@ -34,12 +38,13 @@ export class ReleaseWorkflow implements Step<ReleaseOptions, ReleaseState> {
   readonly preparation: Workflow<ReleaseOptions, BuiltRelease>;
 
   constructor(private readonly config: ReleaseConfig = {}) {
-    config = Object.freeze({ ...config });
+    validateDestinations(config);
+    config = Object.freeze({ ...config, ...referenceOptions(config), ...floatingTagOptions(config) });
     this.config = config;
     this.preparation = prepareRelease(Workflow.start<ReleaseOptions>(new ReleaseObserver(), config.provider)
       .then(new InitializeRelease(config))
       .then(new PrepareRelease()));
-    this.workflow = finishRelease(this.preparation);
+    this.workflow = finishRelease(this.preparation, true, config.floatingTags !== undefined);
   }
 
   async run(options: ReleaseOptions = {}, execution?: ExecutionContext, provider?: ExecutionProvider): Promise<ReleaseState> {
@@ -80,11 +85,12 @@ export async function verify({
   const store = services.store || new DirectoryReleaseStore(await artifactDirectory(cwd, execute, artifacts));
   const state = await store.read();
   const npm = new NpmPackage(cwd, execute);
-  const publisher = services.publisher || npm;
+  const publisher = state.registry === false ? null : services.publisher || npm;
   return verifyRetained(log, provider, {
     repository: services.repository || new Git(execute, { branch: state.branch, remote: state.remote }),
-    project: services.project || npm, publisher, store,
-    verifier: services.verifier || new RegistryVisibility(publisher),
+    project: services.project || (state.artifact?.commit !== undefined ? new GitHubAction({ cwd, run: execute, env })
+      : state.artifact?.filename?.endsWith(".zip") ? new ZipArchive({ cwd, run: execute, env }) : npm), publisher, store,
+    verifier: publisher ? services.verifier || new RegistryVisibility(publisher) : null,
     changelog: services.changelog || null, host: services.host || null,
     validator: services.validator || new HookValidator(), versions: services.versions || new NumericPatchVersions(),
   });

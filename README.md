@@ -13,7 +13,7 @@ Implements [Releases as Code](https://code.dblock.org/2026/11/12/releases-as-cod
 Requires Node.js 22.14+ and npm 11.5.1+; the release workflow defaults to Node.js 26/npm 12.
 
 ```sh
-npm install --save-dev --save-exact npm-package-release@0.2.0
+npm install --save-dev --save-exact npm-package-release@0.3.0
 ```
 
 The CLI is `npr`, but do not install the unrelated npm package `npr`.
@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.2.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.3.0
     with:
       version: ${{ inputs.version }}
 ```
@@ -90,7 +90,7 @@ This publishes the checked-in version and prepares the next patch version. After
 
 ## Configuration
 
-See [Detailed Usage](docs/usage.md) for CLI/API commands and defaults; [Changelog Templates](docs/changelogs.md) for contribution prompts and categories; [Lifecycle Hooks](docs/hooks.md) for ordered stage extensions; [Composable Workflows](docs/workflows.md) for custom classes and services; and [Semantic Releases](docs/semantic.md) for opt-in Conventional Commits versioning and generated notes.
+See [Detailed Usage](docs/usage.md) for CLI/API commands and defaults; [Changelog Templates](docs/changelogs.md) for contribution prompts and categories; [Lifecycle Hooks](docs/hooks.md) for ordered stage extensions; [Composable Workflows](docs/workflows.md) for custom classes and services; [Version References](docs/usage.md#version-references) for files such as manifests and install snippets; [Releases Without a Registry](docs/usage.md#releases-without-a-registry) [Zip Archives](docs/usage.md#zip-archives) for projects, such as browser extensions, released only as GitHub Releases; [GitHub Actions Releases](docs/usage.md#github-actions-releases) for JavaScript actions whose release tags point at build commits, with optional [Floating Tags](docs/usage.md#floating-tags); and [Semantic Releases](docs/semantic.md) for opt-in Conventional Commits versioning and generated notes.
 
 ## Contributing
 

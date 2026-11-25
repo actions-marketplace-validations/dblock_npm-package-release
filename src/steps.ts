@@ -7,6 +7,7 @@ import { Git } from "./git.js";
 import { NpmPackage } from "./package.js";
 import { Release } from "./release-description.js";
 import { lifecycleFor } from "./lifecycle.js";
+import { updateReferences, versionReferences } from "./references.js";
 import type { LifecycleInvocation, LifecycleFailure } from "./lifecycle.js";
 import { currentExecutionProvider } from "./execution.js";
 import type { ExecutionContext, ExecutionProvider } from "./execution.js";
@@ -15,7 +16,7 @@ import {
   RegistryVisibility, snapshot, verificationOptions,
 } from "./services.js";
 import type {
-  Artifact, Command, Environment, HookContext, Log, PackageManifest, ReleaseConfig, ReleaseOptions, ReleaseRepository,
+  Artifact, Command, Environment, HookContext, Log, PackageManifest, PackageProject, ProjectContext, ReleaseConfig, ReleaseOptions, ReleaseRepository,
   ReleaseServices, ReleaseState,
 } from "./contracts.js";
 import type { Step, StepEvent, WorkflowObserver } from "./workflow.js";
@@ -138,6 +139,56 @@ function validateConfig(config: ReleaseConfig): void {
   for (const hook of ["prepare", "next"] as const) {
     if (config[hook] !== undefined && typeof config[hook] !== "function") throw new Error(`${hook} must be a function.`);
   }
+  validateDestinations(config);
+  referenceOptions(config);
+  floatingTagOptions(config);
+}
+
+export function floatingTagOptions(config: ReleaseConfig): Pick<ReleaseConfig, "floatingTags"> {
+  if (!config || typeof config !== "object" || config.floatingTags === undefined) return {};
+  const tags = config.floatingTags;
+  if (!Array.isArray(tags) || !tags.length || tags.some((tag) => tag !== "major" && tag !== "minor") ||
+    new Set(tags).size !== tags.length) {
+    throw new Error('floatingTags must be a nonempty list of distinct "major" and "minor" entries.');
+  }
+  return { floatingTags: Object.freeze([...tags]) };
+}
+
+export function referenceOptions(config: ReleaseConfig): Pick<ReleaseConfig, "versionReferences" | "releaseReferences"> {
+  if (!config || typeof config !== "object") return {};
+  const options: { versionReferences?: ReleaseConfig["versionReferences"]; releaseReferences?: ReleaseConfig["releaseReferences"] } = {};
+  for (const option of ["versionReferences", "releaseReferences"] as const) {
+    const references = versionReferences(config[option], option);
+    if (references) options[option] = references;
+  }
+  return options;
+}
+
+function updateVersionReferences(runtime: ReleaseRuntime, phase: string, version: string,
+  execution?: ExecutionContext): Promise<void> {
+  const { versionReferences: references, releaseReferences } = runtime.config;
+  return updateReferences([
+    { references, version, option: "versionReferences" },
+    { references: releaseReferences, version: runtime.identity.version, option: "releaseReferences" },
+  ], runtime.cwd, runtime.hook(phase, execution).run);
+}
+
+export function validateDestinations(config: ReleaseConfig): void {
+  if (!config || typeof config !== "object") return;
+  if (config.publisher === null) {
+    if (config.host === null) {
+      throw new Error("A release without a registry (publisher: null) requires a release host, such as GitHubReleaseHost.");
+    }
+    if (config.verifier !== undefined && config.verifier !== null) {
+      throw new Error("A registry verifier requires a publisher; omit verifier when publisher is null.");
+    }
+  } else if (config.verifier === null) {
+    throw new Error("verifier: null requires publisher: null; registry releases always verify visibility.");
+  }
+}
+
+function bindProject(config: ReleaseConfig, context: ProjectContext): PackageProject | undefined {
+  return config.project?.bind ? config.project.bind(Object.freeze(context)) : config.project;
 }
 
 function releaseHost(config: ReleaseConfig, run: Command, manifest: PackageManifest) {
@@ -153,7 +204,7 @@ function releaseServices(config: ReleaseConfig,
     ...core,
     validator: config.validator || new HookValidator(),
     changelog: config.changelog === undefined ? new KeepAChangelog() : config.changelog,
-    verifier: config.verifier || new RegistryVisibility(core.publisher),
+    verifier: core.publisher ? config.verifier || new RegistryVisibility(core.publisher) : null,
   });
 }
 
@@ -206,7 +257,7 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     const verification = verificationOptions(config.verifier?.options);
     let execute = scopedCommand(cwd, run, timezone, "release", env);
     const repository = await this.repository(cwd, execute, provider, env);
-    const project = config.project || new NpmPackage(cwd, execute);
+    const project = bindProject(config, { cwd, run: execute, env }) || new NpmPackage(cwd, execute);
     const manifest = await project.read();
     const versions = config.versions || new NumericPatchVersions();
     const { version, nextVersion } = versions.select(manifest.version, options.version);
@@ -216,9 +267,9 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     const { previousVersion } = captured;
     execute = scopedCommand(cwd, run, timezone, "release", env);
     const npm = new NpmPackage(cwd, execute);
-    const publisher = config.publisher || npm;
+    const publisher = config.publisher === undefined ? npm : config.publisher;
     const host = releaseHost(config, execute, manifest);
-    const published = await publisher.view(manifest.name, version);
+    const published = await publisher?.view(manifest.name, version);
     if (published && (!published.dist?.integrity || !published.dist.shasum)) {
       throw new Error("Published archive integrity is unavailable.");
     }
@@ -226,11 +277,11 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     const state = snapshot({
       name: manifest.name, version, previousVersion, nextVersion,
       date, timezone, branch: repository.branch, remote: repository.remote, initialCommit: repository.initialCommit,
-      verificationOptions: verification, phase: "started",
+      verificationOptions: verification, ...(publisher ? {} : { registry: false as const }), phase: "started",
     });
     await store.initialize(state);
     const services = releaseServices(config, {
-      repository, project: config.project || npm, publisher, versions, store, host,
+      repository, project: bindProject(config, { cwd, run: execute, env }) || npm, publisher, versions, store, host,
     });
     const runtime = new ReleaseRuntime(config, cwd, run, log, env, services, state, provider, lifecycleFor(options));
     return Object.freeze({ kind: "initialized", runtime, state, release: runtime.description() });
@@ -247,6 +298,7 @@ export class PrepareRelease implements Step<InitializedRelease, PreparedRelease>
       const before = runtime.hook("prepare", execution);
       await runtime.lifecycle?.invoke("prepare", "before", before, before.execution);
       await project.setVersion(state.version);
+      await updateVersionReferences(runtime, "prepare", state.version, execution);
       notes = await changelog?.release({ ...input.release, cwd: runtime.cwd }) || "";
       await runtime.config.prepare?.(runtime.hook("prepare", execution?.withRelease(input.release.withNotes(notes))));
       const after = runtime.hook("prepare", execution?.withRelease(input.release.withNotes(notes)));
@@ -298,7 +350,7 @@ export class BuildArtifact implements Step<CommittedRelease, BuiltRelease> {
     await project.intact(store.directory, updated);
     await repository.clean();
     await repository.current(state.initialCommit, state.version);
-    await repository.tag(state.version);
+    await repository.tag(state.version, artifact.commit);
     await repository.bundle(join(store.directory, "release.bundle"), state.version);
     await writeFile(join(store.directory, "release-notes.md"), notes + "\n");
     return Object.freeze({ kind: "built", runtime, release, state: await runtime.report(updated, "built") });
@@ -311,6 +363,7 @@ export class PublishArtifact implements Step<BuiltRelease, PublishedRelease> {
     const { runtime, state } = input;
     const { project, publisher, store } = runtime.services;
     await project.intact(store.directory, state);
+    if (!publisher) return Object.freeze({ ...input, kind: "published", state });
     await runtime.report(state, "publishing");
     await publisher.publish(join(store.directory, state.artifact.filename));
     const published = await runtime.report(state, "published");
@@ -323,7 +376,7 @@ export class PushRelease implements Step<PublishedRelease, PushedRelease> {
   readonly id = "push";
   async run(input: PublishedRelease): Promise<PushedRelease> {
     const { runtime, state } = input;
-    await runtime.services.repository.push(state.releaseCommit, state.version);
+    await runtime.services.repository.push(state.releaseCommit, state.version, state.artifact.commit);
     return Object.freeze({ ...input, kind: "pushed", state: await runtime.report(state, "pushed") });
   }
 }
@@ -337,6 +390,22 @@ export class CreateHostedRelease implements Step<PushedRelease, HostedRelease> {
       archive: join(store.directory, state.artifact.filename), notes: join(store.directory, "release-notes.md"),
     });
     return Object.freeze({ ...input, kind: "hosted", state: await runtime.report(state, "hosted") });
+  }
+}
+
+export class MoveFloatingTags implements Step<HostedRelease, HostedRelease> {
+  readonly id = "floating-tags";
+  async run(input: HostedRelease): Promise<HostedRelease> {
+    const { runtime, state } = input;
+    const kinds = runtime.config.floatingTags;
+    if (!kinds?.length) return input;
+    const { repository } = runtime.services;
+    if (!repository.floatingTags) throw new Error("Floating tags require a repository that implements floatingTags.");
+    const floatingTags = await repository.floatingTags(state.version, state.artifact.commit ?? state.releaseCommit, kinds);
+    const updated = snapshot({ ...state, floatingTags });
+    await runtime.services.store.save(updated);
+    runtime.log(`[npr] floating tags at v${state.version}: ${floatingTags.join(", ") || "none"}`);
+    return Object.freeze({ ...input, state: updated });
   }
 }
 
@@ -361,6 +430,7 @@ export class PrepareNextVersion implements Step<HostedRelease | PushedRelease, N
         const context = runtime.hook("next", execution);
         await runtime.lifecycle?.invoke("next", "before", context, context.execution);
         await project.setVersion(state.nextVersion);
+        await updateVersionReferences(runtime, "next", state.nextVersion, execution);
         await changelog?.next({ version: state.nextVersion, releasedVersion: state.version, cwd: runtime.cwd });
         await runtime.config.next?.(runtime.hook("next", execution));
         await runtime.lifecycle?.invoke("next", "after", context, context.execution);
@@ -399,14 +469,30 @@ export async function verifyRetained(
     if (!state.artifact) throw new Error("Missing retained archive.");
     await services.project.intact(services.store.directory, { ...state, artifact: state.artifact });
     if (!state.releaseCommit || !/^[a-f0-9]{40,64}$/u.test(state.releaseCommit)) throw new Error("Missing release commit identity.");
-    await services.repository.verifyTag(state.version, state.releaseCommit);
+    const { commit } = state.artifact;
+    if (commit !== undefined && (typeof commit !== "string" || !/^[a-f0-9]{40,64}$/u.test(commit))) {
+      throw new Error("Invalid retained build commit identity.");
+    }
+    await services.repository.verifyTag(state.version, commit ?? state.releaseCommit);
+    if (state.floatingTags !== undefined) {
+      if (!Array.isArray(state.floatingTags) || !services.repository.verifyFloatingTags) {
+        throw new Error("Retained floating tags cannot be verified.");
+      }
+      await services.repository.verifyFloatingTags(state.version, state.floatingTags);
+    }
     log(`[npr] verifying: ${state.name}@${state.version}`);
-    const verification = await services.verifier.verify({ ...state, artifact: state.artifact }, state.verificationOptions, log);
+    const registry = state.registry !== false;
+    if (registry && !services.verifier) throw new Error("Registry verification requires a verifier.");
+    const verification = registry
+      ? await services.verifier!.verify({ ...state, artifact: state.artifact }, state.verificationOptions, log)
+      : "verified";
     state = snapshot({ ...state, verification, activeStep: undefined });
     await services.store.save(state);
     const message = verification === "verified" ? "verified" : "release could not be verified";
     log(`[npr] ${message}: ${state.name}@${state.version}`);
-    await provider.summary(`\n## npm Release Verification\n\n${state.name}@${state.version}: ${message}.\n`);
+    await provider.summary(registry
+      ? `\n## npm Release Verification\n\n${state.name}@${state.version}: ${message}.\n`
+      : `\n## Release Verification\n\n${state.name}@${state.version}: ${message} without a package registry.\n`);
     return state;
   } catch (error) {
     await services.store.save({ ...state, verification: "failed", error: error instanceof Error ? error.message : String(error) });

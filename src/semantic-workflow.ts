@@ -4,13 +4,14 @@ import { resolve } from "node:path";
 import { command } from "./command.js";
 import { generatedChangelog } from "./changelog.js";
 import { Workflow } from "./workflow.js";
+import { GitHubAction } from "./action.js";
 import { prepareRelease, finishRelease } from "./release.js";
 import { lifecycleOptions } from "./lifecycle.js";
 import { snapshot } from "./services.js";
 import { GitHistory, SemanticRelease, SemanticDecision, semanticPlan } from "./semantic.js";
 import {
   InitializeRelease, PrepareRelease,
-  ReleaseRuntime, ReleaseObserver, scopedCommand,
+  ReleaseRuntime, ReleaseObserver, floatingTagOptions, referenceOptions, scopedCommand, validateDestinations,
 } from "./steps.js";
 import type { Step } from "./workflow.js";
 import type { ExecutionContext, ExecutionProvider } from "./execution.js";
@@ -109,7 +110,11 @@ export class SemanticReleaseWorkflow implements Step<ReleaseOptions, ReleaseStat
   readonly workflow: Workflow<ReleaseOptions, ReleaseState>;
 
   constructor(config: SemanticReleaseConfig = {}) {
-    config = Object.freeze({ ...config });
+    validateDestinations(config);
+    if (config.project instanceof GitHubAction) {
+      throw new Error("SemanticReleaseWorkflow does not support GitHubAction: its release tags are not on the default branch history.");
+    }
+    config = Object.freeze({ ...config, ...referenceOptions(config), ...floatingTagOptions(config) });
     this.config = config;
     const nextDevelopment = config.nextDevelopment ?? false;
     this.preparation = prepareRelease(Workflow.start<ReleaseOptions>(new ReleaseObserver(), config.provider)
@@ -117,7 +122,7 @@ export class SemanticReleaseWorkflow implements Step<ReleaseOptions, ReleaseStat
       .then(new InitializeSemanticRelease(config))
       .then(new PrepareRelease())
       .then(new ValidateSemanticDecision()));
-    this.workflow = finishRelease(this.preparation, nextDevelopment);
+    this.workflow = finishRelease(this.preparation, nextDevelopment, config.floatingTags !== undefined);
   }
 
   async run(options: ReleaseOptions = {}, execution?: ExecutionContext, provider?: ExecutionProvider): Promise<ReleaseState> {
