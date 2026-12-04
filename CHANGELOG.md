@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (Next)
+## 0.5.0 (2026/12/04)
 
 - [#63](https://github.com/dblock/npm-package-release/pull/63): Document `gh api` commands that restrict the `release` environment to the default branch, with separate README sections for new and existing npm packages - [@dblock](https://github.com/dblock).
 - [#64](https://github.com/dblock/npm-package-release/pull/64): Document that `npr reserve` may not deprecate the `0.0.0` placeholder while npm is still processing a new package, and how to deprecate it after the first release - [@dblock](https://github.com/dblock).
@@ -11,7 +11,6 @@
 - [#69](https://github.com/dblock/npm-package-release/pull/69): Split the release tests into three files so testlanes can balance them across shards; on Windows they took more than 100 seconds in one file - [@dblock](https://github.com/dblock).
 - [#71](https://github.com/dblock/npm-package-release/pull/71): Update testlanes to 0.3.0, which has no separate planning job, cutting the Test workflow from 380 to 261 seconds - [@dblock](https://github.com/dblock).
 - [#72](https://github.com/dblock/npm-package-release/pull/72): Release several JavaScript actions from one repository with the `GitHubAction` option `actions`, which lists the directories that hold each action's metadata; `ActionBuild.metadata` is now a list of paths - [@dblock](https://github.com/dblock).
-- Your contribution here.
 
 ## 0.4.0 (2026/11/26)
 
