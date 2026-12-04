@@ -19,7 +19,7 @@ Run these steps from a checkout of **your package's repository** with Node.js 26
 Install the tool as an exact development dependency and commit the lockfile:
 
 ```sh
-npm install --save-dev --save-exact npm-package-release@0.5.0
+npm install --save-dev --save-exact npm-package-release@0.6.0
 ```
 
 Create `npr.config.js`:
@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.5.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
     with:
       version: ${{ inputs.version }}
 ```
@@ -448,7 +448,7 @@ await verify();
 
 ## GitHub Actions
 
-The [step 2](#2-add-the-release-workflow) caller runs the reusable `release.yml` at a tag matching your installed `npm-package-release@0.5.0`. Inputs:
+The [step 2](#2-add-the-release-workflow) caller runs the reusable `release.yml` at a tag matching your installed `npm-package-release@0.6.0`. Inputs:
 
 | Input | Default |
 | --- | --- |
@@ -461,7 +461,7 @@ The [step 2](#2-add-the-release-workflow) caller runs the reusable `release.yml`
 
 Node.js and npm versions must be compatible with your package. The workflow runs only on manual dispatch from the default branch, in the `release` environment, and releases only after the prepared artifacts [upload](recovery.md) successfully.
 
-For step-based integration, adapt the [composite action example](../examples/action-release.yml) using `dblock/npm-package-release@v0.5.0` with inputs `config`, `version`, and `timezone`. Your workflow must check out the default branch with full history, set up Node.js and npm, install dependencies, configure Git identity, and provide the manual-dispatch and default-branch guards, `release` environment, `contents: write` and `id-token: write` permissions, and non-canceling concurrency.
+For step-based integration, adapt the [composite action example](../examples/action-release.yml) using `dblock/npm-package-release@v0.6.0` with inputs `config`, `version`, and `timezone`. Your workflow must check out the default branch with full history, set up Node.js and npm, install dependencies, configure Git identity, and provide the manual-dispatch and default-branch guards, `release` environment, `contents: write` and `id-token: write` permissions, and non-canceling concurrency.
 
 Both interfaces need the [new project setup](#new-project-setup); existing packages skip only name reservation. [RELEASING](../RELEASING.md) covers maintaining this tool itself, not your project.
 

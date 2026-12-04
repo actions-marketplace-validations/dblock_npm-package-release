@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 (Next)
+
+- Your contribution here.
+
 ## 0.6.0 (2026/12/04)
 
 - [#74](https://github.com/dblock/npm-package-release/pull/74): Release several projects with one version with `projects`, such as `GitHubAction` with an `NpmPackage` packed from its build commit, so one release ships actions and a command-line tool - [@dblock](https://github.com/dblock).
