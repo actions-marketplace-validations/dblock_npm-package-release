@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1 (Next)
+
+- Your contribution here.
+
 ## 0.5.0 (2026/12/04)
 
 - [#63](https://github.com/dblock/npm-package-release/pull/63): Document `gh api` commands that restrict the `release` environment to the default branch, with separate README sections for new and existing npm packages - [@dblock](https://github.com/dblock).
