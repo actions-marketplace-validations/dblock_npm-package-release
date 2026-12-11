@@ -2,11 +2,11 @@ import {
   Workflow, InitializeRelease, PrepareRelease, ValidateRelease, CommitRelease, BuildArtifact,
   PublishArtifact, release, ReleaseWorkflow,
   LocalExecutionProvider, prepare,
-  SemanticReleaseWorkflow, AnalyzeSemanticRelease, InitializeSemanticRelease, KeepAChangelog, IntrideaChangelog, HookValidator,
-  LifecycleHooks, MarkdownSection, GeneratedChangelog, ZipArchive, GitHubAction, actionEntryPoints, buildCommitMessage,
+  SemanticReleaseWorkflow, PatchDevelopment, AnalyzeSemanticRelease, InitializeSemanticRelease, KeepAChangelog, IntrideaChangelog, HookValidator,
+  LifecycleHooks, MarkdownSection, GeneratedChangelog, ZipArchive, GitHubAction, NpmPackage, actionEntryPoints, buildCommitMessage,
 } from "../../src/index.js";
 import type {
-  Step, BuiltRelease, ReleaseOptions, Changelog, PackagePublisher, ReleaseValidator, VersionPolicy,
+  Step, BuiltRelease, ReleaseOptions, Changelog, PackagePublisher, ReleaseValidator, VersionPolicy, DevelopmentPolicy,
   ReleaseHost, ReleaseStore, ReleaseRepository, PackageProject, RegistryVerifier, ReleaseServices,
   ExecutionContext, ExecutionProvider,
   SemanticHistory, CommitAnalyzer, SemanticVersionPolicy, SemanticNotes, SemanticDecision,
@@ -28,7 +28,7 @@ export async function commitContract(repository: ReleaseRepository, tree: string
 class InspectArtifact implements Step<BuiltRelease, BuiltRelease> {
   readonly id = "inspect";
   async run(input: BuiltRelease, execution?: ExecutionContext, provider?: ExecutionProvider): Promise<BuiltRelease> {
-    input.runtime.log(input.state.artifact.integrity);
+    input.runtime.log(input.state.artifacts[0].integrity);
     execution?.release?.manifestVersion satisfies string | undefined;
     provider?.context satisfies ExecutionProvider["context"] | undefined;
     if (execution) {
@@ -42,7 +42,9 @@ class InspectArtifact implements Step<BuiltRelease, BuiltRelease> {
     // @ts-expect-error Release identity cannot be mutated by a step.
     input.state.version = "9.9.9";
     // @ts-expect-error Artifact checksums cannot be mutated by a step.
-    input.state.artifact.integrity = "changed";
+    input.state.artifacts[0].integrity = "changed";
+    // @ts-expect-error Retained archives cannot be replaced by a step.
+    input.state.artifacts.push(input.state.artifacts[0]);
     return input;
   }
 }
@@ -58,7 +60,7 @@ const workflow = Workflow.start<ReleaseOptions>()
   .then(new PublishArtifact());
 export async function resultContract() {
   const published = await release(workflow);
-  published.state.artifact.integrity satisfies string;
+  published.state.artifacts[0].integrity satisfies string;
 }
 
 // @ts-expect-error Publishing requires a built artifact, not release options.
@@ -73,9 +75,19 @@ class Notes implements Changelog {
   async next(): Promise<void> {}
 }
 class Versions implements VersionPolicy {
-  select(version: string) { return { version, nextVersion: "1.0.0" }; }
+  select(version: string) { return { version }; }
+}
+class Development implements DevelopmentPolicy {
+  next(version: string) { return `${version}-next`; }
 }
 new ReleaseWorkflow({ changelog: new Notes(), versions: new Versions(), provider: new LocalExecutionProvider({}) });
+new ReleaseWorkflow({ development: new Development() });
+new ReleaseWorkflow({ development: null });
+new SemanticReleaseWorkflow({ development: new PatchDevelopment() });
+// @ts-expect-error nextDevelopment was replaced by development.
+new SemanticReleaseWorkflow({ nextDevelopment: true });
+// @ts-expect-error A development policy implements next.
+new ReleaseWorkflow({ development: true });
 new ReleaseWorkflow();
 new ReleaseWorkflow({ changelog: new KeepAChangelog("docs/CHANGES.md"), validator: new HookValidator() });
 new ReleaseWorkflow({ changelog: new IntrideaChangelog() });
@@ -97,12 +109,12 @@ new IntrideaChangelog("CHANGELOG.md", { placeholder: null });
 class CheckBuiltArchive implements LifecycleHook<"build", "after"> {
   readonly id = "check-built-archive";
   async run(hookContext: LifecycleContext<"build", "after">): Promise<void> {
-    hookContext.output.state.artifact.integrity satisfies string;
+    hookContext.output.state.artifacts[0].integrity satisfies string;
     hookContext.execution.release?.version satisfies string | undefined;
     // @ts-expect-error Hook metadata is immutable.
     hookContext.index = 2;
     // @ts-expect-error Release artifact records are immutable.
-    hookContext.output.state.artifact.integrity = "changed";
+    hookContext.output.state.artifacts[0].integrity = "changed";
     // @ts-expect-error Post-step hooks expose output, not an ambiguous value.
     String(hookContext.value);
     // @ts-expect-error Step input belongs to before hooks.
@@ -147,7 +159,7 @@ prepare(config);
 export async function preparationContracts() {
   const workflow = new ReleaseWorkflow(config);
   const built = await prepare(workflow);
-  built.state.artifact.integrity satisfies string;
+  built.state.artifacts[0].integrity satisfies string;
   const completed = await release(workflow, { env: built.runtime.env });
   completed.verification satisfies string | undefined;
 }
@@ -207,9 +219,15 @@ new ZipArchive().bind({ cwd: ".", run: async () => "", env: {} }) satisfies Pack
 new ZipArchive({ build: "npm run build" });
 new ReleaseWorkflow({ project: new GitHubAction({ build: ["npm", "run", "build"], output: ["dist"], name: "example-action" }), publisher: null });
 new GitHubAction().bind({ cwd: ".", run: async () => "", env: {} }) satisfies PackageProject;
-export async function actionContracts(action: GitHubAction, artifact: BuiltRelease["state"]["artifact"]) {
+new NpmPackage().bind({ cwd: ".", run: async () => "", env: {} }) satisfies PackageProject;
+new ReleaseWorkflow({ projects: [new GitHubAction({ actions: ["action"], output: ["action/dist", "dist"] }), new NpmPackage()] });
+// @ts-expect-error Projects are a list.
+new ReleaseWorkflow({ projects: new NpmPackage() });
+new GitHubAction({ actions: ["coordinator", "worker"], output: ["coordinator/dist", "worker/dist"] }).actions satisfies readonly string[];
+export async function actionContracts(action: GitHubAction, artifact: BuiltRelease["state"]["artifacts"][number]) {
   const build = await action.commit("1.0.0");
   build.commit satisfies string;
+  build.metadata satisfies readonly string[];
   artifact.commit satisfies string | undefined;
   actionEntryPoints("runs:\n  using: node24\n  main: dist/index.js\n") satisfies string[];
   buildCommitMessage("1.0.0") satisfies string;

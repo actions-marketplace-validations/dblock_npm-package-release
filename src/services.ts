@@ -12,7 +12,7 @@ import { semanticPlan } from "./semantic.js";
 import type {
   Artifact, ArtifactContext, Changelog, ChangelogFormat, Command, HookContext, Log, PackagePublisher,
   RegistryVerifier, ReleaseHost, ReleaseIdentity, ReleaseState, ReleaseStore,
-  ReleaseValidator, ValidationHooks, Verification, VerificationOptions, VersionPolicy,
+  ReleaseValidator, ValidationHooks, Verification, VerificationOptions, VersionPolicy, DevelopmentPolicy,
 } from "./contracts.js";
 
 export function verificationOptions(options: Partial<VerificationOptions> = {}): VerificationOptions {
@@ -22,11 +22,29 @@ export function verificationOptions(options: Partial<VerificationOptions> = {}):
   return Object.freeze({ attempts, delay });
 }
 
+/** The archives a release state retains, reading the single archive of earlier releases as a list of one. */
+export function releaseArtifacts(state: ReleaseState): readonly Artifact[] {
+  if (state.artifacts !== undefined) {
+    if (!Array.isArray(state.artifacts) || state.artifacts.some((artifact) => !artifact || typeof artifact !== "object")) {
+      throw new Error("Invalid retained archives.");
+    }
+    return state.artifacts;
+  }
+  return state.artifact ? [state.artifact] : [];
+}
+
+/** Whether an archive is an npm package, which the publisher publishes. */
+export function packageArchive(artifact: Artifact): boolean {
+  return artifact.filename.endsWith(".tgz");
+}
+
 export function snapshot<State extends ReleaseState>(state: State): Readonly<State> {
+  const artifacts = releaseArtifacts(state);
+  const current = Object.fromEntries(Object.entries(state).filter(([key]) => key !== "artifact")) as State;
   return Object.freeze({
-    ...state,
+    ...current,
     verificationOptions: Object.freeze({ ...state.verificationOptions }),
-    ...(state.artifact ? { artifact: Object.freeze({ ...state.artifact }) } : {}),
+    ...(state.artifacts !== undefined || state.artifact ? { artifacts: Object.freeze(artifacts.map((item) => Object.freeze({ ...item }))) } : {}),
     ...(state.floatingTags ? { floatingTags: Object.freeze([...state.floatingTags]) } : {}),
     ...(state.semantic ? { semantic: semanticPlan(state.semantic) } : {}),
   });
@@ -36,9 +54,15 @@ export class NumericPatchVersions implements VersionPolicy {
   select(current: string, requested?: string) {
     const version = numericVersion(requested?.trim() || current);
     if (!valid(version)) throw new Error("Invalid semantic version.");
-    const nextVersion = inc(version, "patch");
+    return Object.freeze({ version });
+  }
+}
+
+export class PatchDevelopment implements DevelopmentPolicy {
+  next(version: string): string {
+    const nextVersion = valid(version) && inc(version, "patch");
     if (!nextVersion) throw new Error("Cannot increment the selected version.");
-    return Object.freeze({ version, nextVersion });
+    return nextVersion;
   }
 }
 

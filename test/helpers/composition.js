@@ -51,10 +51,9 @@ export async function checkComposition(t, api) {
     }
   }
   class NextMinor {
-    select(current, requested) {
-      const version = requested || current;
+    next(version) {
       const [major, minor] = version.split(".").map(Number);
-      return { version, nextVersion: `${major}.${minor + 1}.0` };
+      return `${major}.${minor + 1}.0`;
     }
   }
   class ProjectChecks {
@@ -88,8 +87,8 @@ export async function checkComposition(t, api) {
       assert.equal(context.release, execution.release);
       snapshots.push(execution);
       assert.throws(() => { context.state.version = "9.9.9"; }, TypeError);
-      assert.throws(() => { context.state.artifact.integrity = "changed"; }, TypeError);
-      assert.ok((await readFile(join(fixture.artifacts, context.state.artifact.filename))).length);
+      assert.throws(() => { context.state.artifacts[0].integrity = "changed"; }, TypeError);
+      assert.ok((await readFile(join(fixture.artifacts, context.state.artifacts[0].filename))).length);
       fixture.events.push("project artifact check");
       return context;
     }
@@ -122,7 +121,7 @@ export async function checkComposition(t, api) {
   const workflow = api.Workflow.start(new api.ReleaseObserver())
     .then(new api.InitializeRelease({
       ...fixture.config,
-      changelog: new ProjectNotes(), versions: new NextMinor(),
+      changelog: new ProjectNotes(), development: new NextMinor(),
       validator: new ProjectChecks(), host: new ProjectHost(), publisher, repository,
       verifier: new api.RegistryVisibility(publisher, { attempts: 3, delay: 0 }),
     }))

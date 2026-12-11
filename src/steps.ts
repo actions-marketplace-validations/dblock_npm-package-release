@@ -1,10 +1,14 @@
-import { realpath, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import console from "node:console";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import process from "node:process";
+import { gt, valid } from "semver";
 import { command, numericVersion } from "./command.js";
+import { GitHubAction } from "./action.js";
 import { Git } from "./git.js";
 import { NpmPackage } from "./package.js";
+import { ZipArchive } from "./zip.js";
 import { Release } from "./release-description.js";
 import { lifecycleFor } from "./lifecycle.js";
 import { updateReferences, versionReferences } from "./references.js";
@@ -13,11 +17,11 @@ import { currentExecutionProvider } from "./execution.js";
 import type { ExecutionContext, ExecutionProvider } from "./execution.js";
 import {
   DirectoryReleaseStore, GitHubReleaseHost, HookValidator, KeepAChangelog, NumericPatchVersions,
-  RegistryVisibility, snapshot, verificationOptions,
+  packageArchive, PatchDevelopment, RegistryVisibility, releaseArtifacts, snapshot, verificationOptions,
 } from "./services.js";
 import type {
-  Artifact, Command, Environment, HookContext, Log, PackageManifest, PackageProject, ProjectContext, ReleaseConfig, ReleaseOptions, ReleaseRepository,
-  ReleaseServices, ReleaseState,
+  Artifact, Command, DevelopmentPolicy, Environment, HookContext, Log, PackageManifest, PackageProject, ProjectContext, ReleaseConfig, ReleaseOptions, ReleaseRepository,
+  ReleaseServices, ReleaseState, Verification,
 } from "./contracts.js";
 import type { Step, StepEvent, WorkflowObserver } from "./workflow.js";
 
@@ -58,7 +62,7 @@ export class ReleaseRuntime {
     return Object.freeze({
       execution,
       cwd: this.cwd,
-      version: phase === "next" ? this.identity.nextVersion : this.identity.version,
+      version: phase === "next" ? this.identity.nextVersion ?? this.identity.version : this.identity.version,
       releasedVersion: this.identity.version, previousVersion: this.identity.previousVersion,
       date: this.identity.date, phase,
       run: scopedCommand(this.cwd, this.run, this.identity.timezone, phase, this.env),
@@ -86,7 +90,7 @@ export type PreparedRelease = ReleaseContext<"prepared", PreparedState> & { read
 export type ValidatedRelease = ReleaseContext<"validated", PreparedState> & { readonly notes: string };
 type CommittedState = PreparedState & { readonly releaseCommit: string };
 export type CommittedRelease = ReleaseContext<"committed", CommittedState> & { readonly notes: string };
-type ArtifactState = CommittedState & { readonly artifact: Artifact };
+type ArtifactState = CommittedState & { readonly artifacts: readonly Artifact[] };
 export type BuiltRelease = ReleaseContext<"built", ArtifactState>;
 export type PublishedRelease = ReleaseContext<"published", ArtifactState>;
 export type PushedRelease = ReleaseContext<"pushed", ArtifactState>;
@@ -142,6 +146,22 @@ function validateConfig(config: ReleaseConfig): void {
   validateDestinations(config);
   referenceOptions(config);
   floatingTagOptions(config);
+  developmentOptions(config);
+}
+
+export function developmentOptions(config: ReleaseConfig,
+  fallback: DevelopmentPolicy | null = new PatchDevelopment()): { readonly development: DevelopmentPolicy | null } {
+  if (config && typeof config === "object" && Object.hasOwn(config, "nextDevelopment")) {
+    throw new Error("nextDevelopment was replaced by development: pass new PatchDevelopment(), or null.");
+  }
+  const development = config?.development === undefined ? fallback : config.development;
+  if (development !== null && (typeof development !== "object" || typeof development.next !== "function")) {
+    throw new Error("development must implement next, or be null.");
+  }
+  if (development === null && config?.next !== undefined) {
+    throw new Error("The next hook needs a development policy; configure development.");
+  }
+  return { development };
 }
 
 export function floatingTagOptions(config: ReleaseConfig): Pick<ReleaseConfig, "floatingTags"> {
@@ -173,8 +193,30 @@ function updateVersionReferences(runtime: ReleaseRuntime, phase: string, version
   ], runtime.cwd, runtime.hook(phase, execution).run);
 }
 
+/** The projects a configuration releases, in build order; empty for the default npm package. */
+export function configuredProjects(config: ReleaseConfig): readonly PackageProject[] {
+  if (config.projects === undefined) return config.project ? [config.project] : [];
+  if (config.project !== undefined) throw new Error("Configure project or projects, not both.");
+  if (!Array.isArray(config.projects) || !config.projects.length ||
+    config.projects.some((project) => !project || typeof project !== "object")) {
+    throw new Error("projects must be a nonempty array of projects.");
+  }
+  if (config.projects.filter((project) => project instanceof GitHubAction).length > 1) {
+    throw new Error("Only one GitHubAction can build the tagged commit; list its actions in one GitHubAction.");
+  }
+  return config.projects;
+}
+
 export function validateDestinations(config: ReleaseConfig): void {
   if (!config || typeof config !== "object") return;
+  const projects = configuredProjects(config);
+  const zip = (project: PackageProject) => project instanceof GitHubAction || project instanceof ZipArchive;
+  if (projects.some(zip) && config.host === null) {
+    throw new Error("A ZIP archive needs a release host to attach it to; omit host: null.");
+  }
+  if (projects.length && projects.every(zip) && config.publisher !== null) {
+    throw new Error("No project builds an npm package to publish; set publisher: null.");
+  }
   if (config.publisher === null) {
     if (config.host === null) {
       throw new Error("A release without a registry (publisher: null) requires a release host, such as GitHubReleaseHost.");
@@ -187,8 +229,17 @@ export function validateDestinations(config: ReleaseConfig): void {
   }
 }
 
-function bindProject(config: ReleaseConfig, context: ProjectContext): PackageProject | undefined {
-  return config.project?.bind ? config.project.bind(Object.freeze(context)) : config.project;
+function bindProjects(config: ReleaseConfig, context: ProjectContext, npm: PackageProject): readonly PackageProject[] {
+  const projects = configuredProjects(config);
+  return projects.length ? projects.map((project) => project.bind ? project.bind(Object.freeze(context)) : project) : [npm];
+}
+
+async function sharedManifest(projects: readonly PackageProject[]): Promise<PackageManifest> {
+  const [manifest, ...others] = await Promise.all(projects.map((project) => project.read()));
+  if (others.some(({ name, version }) => name !== manifest.name || version !== manifest.version)) {
+    throw new Error("Projects must share the package name and version.");
+  }
+  return manifest;
 }
 
 function releaseHost(config: ReleaseConfig, run: Command, manifest: PackageManifest) {
@@ -199,9 +250,12 @@ function releaseHost(config: ReleaseConfig, run: Command, manifest: PackageManif
 }
 
 function releaseServices(config: ReleaseConfig,
-  core: Pick<ReleaseServices, "repository" | "project" | "publisher" | "versions" | "store" | "host">): ReleaseServices {
+  core: Pick<ReleaseServices, "repository" | "publisher" | "versions" | "development" | "store" | "host"> &
+    { readonly projects: readonly PackageProject[] }): ReleaseServices {
   return Object.freeze({
     ...core,
+    project: core.projects[0],
+    projects: Object.freeze([...core.projects]),
     validator: config.validator || new HookValidator(),
     changelog: config.changelog === undefined ? new KeepAChangelog() : config.changelog,
     verifier: core.publisher ? config.verifier || new RegistryVisibility(core.publisher) : null,
@@ -257,10 +311,18 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     const verification = verificationOptions(config.verifier?.options);
     let execute = scopedCommand(cwd, run, timezone, "release", env);
     const repository = await this.repository(cwd, execute, provider, env);
-    const project = bindProject(config, { cwd, run: execute, env }) || new NpmPackage(cwd, execute);
-    const manifest = await project.read();
+    const manifest = await sharedManifest(bindProjects(config, { cwd, run: execute, env }, new NpmPackage(cwd, execute)));
     const versions = config.versions || new NumericPatchVersions();
-    const { version, nextVersion } = versions.select(manifest.version, options.version);
+    const selected = versions.select(manifest.version, options.version);
+    if (Object.hasOwn(selected, "nextVersion")) {
+      throw new Error("VersionPolicy selects only the release version; choose the next version with development.");
+    }
+    const { version } = selected;
+    const { development } = developmentOptions(config);
+    const nextVersion = development?.next(version);
+    if (nextVersion !== undefined && (typeof nextVersion !== "string" || !valid(nextVersion) || !gt(nextVersion, version))) {
+      throw new Error("The next development version must be a version after the release.");
+    }
     await repository.current(repository.initialCommit, version);
     const captured = await this.capture(execute, provider, env, repository.initialCommit, manifest.version, date);
     env = captured.env;
@@ -275,13 +337,13 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     }
     const store = config.store || new DirectoryReleaseStore(await artifactDirectory(cwd, execute, options.artifacts));
     const state = snapshot({
-      name: manifest.name, version, previousVersion, nextVersion,
+      name: manifest.name, version, previousVersion, ...(nextVersion === undefined ? {} : { nextVersion }),
       date, timezone, branch: repository.branch, remote: repository.remote, initialCommit: repository.initialCommit,
       verificationOptions: verification, ...(publisher ? {} : { registry: false as const }), phase: "started",
     });
     await store.initialize(state);
     const services = releaseServices(config, {
-      repository, project: bindProject(config, { cwd, run: execute, env }) || npm, publisher, versions, store, host,
+      repository, projects: bindProjects(config, { cwd, run: execute, env }, npm), publisher, versions, development, store, host,
     });
     const runtime = new ReleaseRuntime(config, cwd, run, log, env, services, state, provider, lifecycleFor(options));
     return Object.freeze({ kind: "initialized", runtime, state, release: runtime.description() });
@@ -335,22 +397,74 @@ export class CommitRelease implements Step<ValidatedRelease, CommittedRelease> {
   }
 }
 
+/** The projects a release builds, in order. */
+export function releaseProjects(services: Pick<ReleaseServices, "project" | "projects">): readonly PackageProject[] {
+  return services.projects?.length ? services.projects : [services.project];
+}
+
+/** The commit the release tag points at when a project builds one, such as the build commit of a GitHub Action. */
+export function buildCommit(artifacts: readonly Artifact[]): string | undefined {
+  const commits = artifacts.map(({ commit }) => commit).filter((commit) => commit !== undefined);
+  if (commits.length > 1) throw new Error("Only one project can build the tagged commit.");
+  return commits[0];
+}
+
+/** Check every retained archive with the project that built it. */
+async function intact(services: ReleaseServices, state: ReleaseState): Promise<void> {
+  const projects = releaseProjects(services);
+  const artifacts = releaseArtifacts(state);
+  if (!artifacts.length) throw new Error("Missing retained archive.");
+  if (artifacts.length !== projects.length) throw new Error("Retained archives differ from the configured projects.");
+  for (const [index, artifact] of artifacts.entries()) {
+    await projects[index].intact(services.store.directory, { ...state, artifact });
+  }
+}
+
+/** Extract the files of a build commit, so that the projects after the one that built it pack what the tag holds. */
+async function buildCommitFiles(runtime: ReleaseRuntime, commit: string) {
+  const temporary = await mkdtemp(join(tmpdir(), "npr-build-commit-"));
+  const cwd = join(temporary, "tree");
+  await mkdir(cwd);
+  const run = scopedCommand(runtime.cwd, runtime.run, runtime.identity.timezone, "release", runtime.env);
+  await run("git", ["archive", "--format=tar", `--output=${join(temporary, "tree.tar")}`, commit]);
+  await run("tar", ["-xf", join(temporary, "tree.tar"), "-C", cwd]);
+  const env = Object.freeze({ ...runtime.env, npm_config_ignore_scripts: "true" });
+  return { temporary, context: Object.freeze({ cwd, env, run: scopedCommand(cwd, runtime.run, runtime.identity.timezone, "release", env) }) };
+}
+
+function fromBuildCommit(project: PackageProject, context: ProjectContext): PackageProject {
+  if (!project.bind) throw new Error("A project after the one that builds the tagged commit must implement bind.");
+  return project.bind(context);
+}
+
 export class BuildArtifact implements Step<CommittedRelease, BuiltRelease> {
   readonly id = "build";
   async run(input: CommittedRelease, execution?: ExecutionContext): Promise<BuiltRelease> {
     const { runtime, state, notes, release } = input;
-    const { project, repository, validator, store } = runtime.services;
+    const { repository, validator, store } = runtime.services;
     const building = await runtime.report(state, "building");
-    const artifact = await project.pack(store.directory, release);
-    const updated = snapshot({ ...building, artifact });
-    await store.save(updated);
-    const archive = join(store.directory, artifact.filename);
-    await project.consumer(archive, (consumer) =>
-      validator.artifact(Object.freeze({ ...runtime.hook("artifact", execution), archive, consumer })));
-    await project.intact(store.directory, updated);
+    let updated = snapshot({ ...building, artifacts: [] as readonly Artifact[] });
+    const artifacts: Artifact[] = [];
+    let build: { readonly temporary: string; readonly context: ProjectContext } | undefined;
+    try {
+      for (const configured of releaseProjects(runtime.services)) {
+        const project = build ? fromBuildCommit(configured, build.context) : configured;
+        const artifact = await project.pack(store.directory, release);
+        artifacts.push(artifact);
+        updated = snapshot({ ...updated, artifacts: [...artifacts] });
+        await store.save(updated);
+        const archive = join(store.directory, artifact.filename);
+        await project.consumer(archive, (consumer) =>
+          validator.artifact(Object.freeze({ ...runtime.hook("artifact", execution), archive, consumer })));
+        await project.intact(store.directory, { ...updated, artifact });
+        if (artifact.commit !== undefined && !build) build = await buildCommitFiles(runtime, artifact.commit);
+      }
+    } finally {
+      if (build) await rm(build.temporary, { recursive: true, force: true });
+    }
     await repository.clean();
     await repository.current(state.initialCommit, state.version);
-    await repository.tag(state.version, artifact.commit);
+    await repository.tag(state.version, buildCommit(artifacts));
     await repository.bundle(join(store.directory, "release.bundle"), state.version);
     await writeFile(join(store.directory, "release-notes.md"), notes + "\n");
     return Object.freeze({ kind: "built", runtime, release, state: await runtime.report(updated, "built") });
@@ -361,13 +475,15 @@ export class PublishArtifact implements Step<BuiltRelease, PublishedRelease> {
   readonly id = "publish";
   async run(input: BuiltRelease): Promise<PublishedRelease> {
     const { runtime, state } = input;
-    const { project, publisher, store } = runtime.services;
-    await project.intact(store.directory, state);
+    const { publisher, store } = runtime.services;
+    await intact(runtime.services, state);
     if (!publisher) return Object.freeze({ ...input, kind: "published", state });
+    const packages = releaseArtifacts(state).filter(packageArchive);
+    if (!packages.length) throw new Error("No npm package to publish; set publisher: null.");
     await runtime.report(state, "publishing");
-    await publisher.publish(join(store.directory, state.artifact.filename));
+    for (const artifact of packages) await publisher.publish(join(store.directory, artifact.filename));
     const published = await runtime.report(state, "published");
-    await project.intact(store.directory, state);
+    await intact(runtime.services, state);
     return Object.freeze({ ...input, kind: "published", state: published });
   }
 }
@@ -376,7 +492,7 @@ export class PushRelease implements Step<PublishedRelease, PushedRelease> {
   readonly id = "push";
   async run(input: PublishedRelease): Promise<PushedRelease> {
     const { runtime, state } = input;
-    await runtime.services.repository.push(state.releaseCommit, state.version, state.artifact.commit);
+    await runtime.services.repository.push(state.releaseCommit, state.version, buildCommit(releaseArtifacts(state)));
     return Object.freeze({ ...input, kind: "pushed", state: await runtime.report(state, "pushed") });
   }
 }
@@ -386,9 +502,11 @@ export class CreateHostedRelease implements Step<PushedRelease, HostedRelease> {
   async run(input: PushedRelease): Promise<HostedRelease> {
     const { runtime, state } = input;
     const { store, host } = runtime.services;
-    await host?.create(input.release, {
-      archive: join(store.directory, state.artifact.filename), notes: join(store.directory, "release-notes.md"),
-    });
+    for (const artifact of host ? releaseArtifacts(state) : []) {
+      await host!.create(input.release, {
+        archive: join(store.directory, artifact.filename), notes: join(store.directory, "release-notes.md"),
+      });
+    }
     return Object.freeze({ ...input, kind: "hosted", state: await runtime.report(state, "hosted") });
   }
 }
@@ -401,7 +519,7 @@ export class MoveFloatingTags implements Step<HostedRelease, HostedRelease> {
     if (!kinds?.length) return input;
     const { repository } = runtime.services;
     if (!repository.floatingTags) throw new Error("Floating tags require a repository that implements floatingTags.");
-    const floatingTags = await repository.floatingTags(state.version, state.artifact.commit ?? state.releaseCommit, kinds);
+    const floatingTags = await repository.floatingTags(state.version, buildCommit(releaseArtifacts(state)) ?? state.releaseCommit, kinds);
     const updated = snapshot({ ...state, floatingTags });
     await runtime.services.store.save(updated);
     runtime.log(`[npr] floating tags at v${state.version}: ${floatingTags.join(", ") || "none"}`);
@@ -414,13 +532,15 @@ export class PrepareNextVersion implements Step<HostedRelease | PushedRelease, N
   async run(input: HostedRelease | PushedRelease, execution?: ExecutionContext): Promise<NextRelease> {
     const { runtime, state, release } = input;
     const { project, repository, changelog, validator, store } = runtime.services;
-    if (![state.version, state.nextVersion].includes((await project.read()).version)) {
+    const { nextVersion } = state;
+    if (nextVersion === undefined) throw new Error("No next development version; configure development.");
+    if (![state.version, nextVersion].includes((await project.read()).version)) {
       throw new Error("Refusing to rewind a later development version.");
     }
-    const existing = await repository.nextIteration(state.releaseCommit, state.nextVersion);
+    const existing = await repository.nextIteration(state.releaseCommit, nextVersion);
     let nextCommit: string;
     if (existing) {
-      if ((await project.read()).version !== state.nextVersion) throw new Error("Existing development version differs.");
+      if ((await project.read()).version !== nextVersion) throw new Error("Existing development version differs.");
       await project.lockfile(await project.read());
       await validator.validate(runtime.hook("next", execution));
       await repository.unchanged(existing.tree);
@@ -429,23 +549,23 @@ export class PrepareNextVersion implements Step<HostedRelease | PushedRelease, N
       const nextTree = await repository.stage(async () => {
         const context = runtime.hook("next", execution);
         await runtime.lifecycle?.invoke("next", "before", context, context.execution);
-        await project.setVersion(state.nextVersion);
-        await updateVersionReferences(runtime, "next", state.nextVersion, execution);
-        await changelog?.next({ version: state.nextVersion, releasedVersion: state.version, cwd: runtime.cwd });
+        await project.setVersion(nextVersion);
+        await updateVersionReferences(runtime, "next", nextVersion, execution);
+        await changelog?.next({ version: nextVersion, releasedVersion: state.version, cwd: runtime.cwd });
         await runtime.config.next?.(runtime.hook("next", execution));
         await runtime.lifecycle?.invoke("next", "after", context, context.execution);
-        if ((await project.read()).version !== state.nextVersion) throw new Error("Next hook changed the development version.");
+        if ((await project.read()).version !== nextVersion) throw new Error("Next hook changed the development version.");
         await project.lockfile(await project.read());
       });
       await validator.validate(runtime.hook("next", execution));
-      nextCommit = await repository.commitNext(state.nextVersion, nextTree);
+      nextCommit = await repository.commitNext(nextVersion, nextTree);
     }
     const updated = snapshot({ ...state, nextCommit, activeStep: this.id });
     await store.save(updated);
     await repository.bundle(join(store.directory, "next.bundle"), state.version);
     await repository.push(nextCommit);
     const next = await runtime.report(updated, "next");
-    await project.intact(store.directory, next);
+    await intact(runtime.services, next);
     return Object.freeze({ kind: "next", runtime, release, state: next });
   }
 }
@@ -466,10 +586,10 @@ export async function verifyRetained(
     if (typeof state.name !== "string" || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/u.test(state.name)) {
       throw new Error("Invalid retained package name.");
     }
-    if (!state.artifact) throw new Error("Missing retained archive.");
-    await services.project.intact(services.store.directory, { ...state, artifact: state.artifact });
+    await intact(services, state);
+    const artifacts = releaseArtifacts(state);
     if (!state.releaseCommit || !/^[a-f0-9]{40,64}$/u.test(state.releaseCommit)) throw new Error("Missing release commit identity.");
-    const { commit } = state.artifact;
+    const commit = buildCommit(artifacts);
     if (commit !== undefined && (typeof commit !== "string" || !/^[a-f0-9]{40,64}$/u.test(commit))) {
       throw new Error("Invalid retained build commit identity.");
     }
@@ -483,9 +603,14 @@ export async function verifyRetained(
     log(`[npr] verifying: ${state.name}@${state.version}`);
     const registry = state.registry !== false;
     if (registry && !services.verifier) throw new Error("Registry verification requires a verifier.");
-    const verification = registry
-      ? await services.verifier!.verify({ ...state, artifact: state.artifact }, state.verificationOptions, log)
-      : "verified";
+    const packages = artifacts.filter(packageArchive);
+    if (registry && !packages.length) throw new Error("Missing retained npm package.");
+    let verification: Verification = "verified";
+    for (const artifact of registry ? packages : []) {
+      if (await services.verifier!.verify({ ...state, artifact }, state.verificationOptions, log) !== "verified") {
+        verification = "unverified";
+      }
+    }
     state = snapshot({ ...state, verification, activeStep: undefined });
     await services.store.save(state);
     const message = verification === "verified" ? "verified" : "release could not be verified";

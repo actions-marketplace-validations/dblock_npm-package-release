@@ -132,7 +132,7 @@ if (args[0] === "api") {
     const durable = join(fixture.directory, "uploaded-artifacts");
     await cp(artifacts, durable, { recursive: true });
     const prepared = JSON.parse(await readFile(join(durable, "release.json"), "utf8"));
-    const bytes = await readFile(join(durable, prepared.artifact.filename));
+    const bytes = await readFile(join(durable, prepared.artifacts[0].filename));
     await assert.rejects(readFile(join(durable, "checkpoint.json")), { code: "ENOENT" });
     for (const line of (await readFile(env.GITHUB_ENV, "utf8")).trim().split("\n")) {
       const equals = line.indexOf("=");
@@ -144,7 +144,7 @@ if (args[0] === "api") {
     assert.match(env.SOURCE_DATE_EPOCH, /^\d+$/u);
     if (semantic) {
       assert.equal(prepared.semantic.decision.version, releasedVersion);
-      assert.equal(prepared.semantic.nextDevelopment, false);
+      assert.equal(prepared.nextVersion, undefined);
       assert.equal(JSON.parse(await readFile(env.NPR_STATE_FILE, "utf8")).analysis.version, releasedVersion);
     }
     const output = await command("bash", ["-euo", "pipefail", "-c", steps[publicationStep].run], { cwd: fixture.cwd, env });
@@ -158,7 +158,7 @@ if (args[0] === "api") {
     ], { cwd: fixture.cwd, env });
     assert.equal(await readFile(publication, "utf8"), before);
     assert.equal(JSON.parse(await readFile(join(artifacts, "release.json"), "utf8")).verification, "verified");
-    assert.deepEqual(await readFile(join(artifacts, prepared.artifact.filename)), bytes);
-    assert.deepEqual(await readFile(join(durable, prepared.artifact.filename)), bytes);
+    assert.deepEqual(await readFile(join(artifacts, prepared.artifacts[0].filename)), bytes);
+    assert.deepEqual(await readFile(join(durable, prepared.artifacts[0].filename)), bytes);
   }
 }

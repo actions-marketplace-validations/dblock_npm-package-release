@@ -6,23 +6,23 @@
 
 **Release your npm package from GitHub Actions without maintaining custom release scripts or storing an npm publish token.**
 
-Implements [Releases as Code](https://code.dblock.org/2026/11/12/releases-as-code.html) for JavaScript packages. Release from GitHub Actions, test your package and run its lint checks, publish to npm, optionally update the changelog, create a Git tag and GitHub Release, and prepare the next development iteration. Compose workflows from classes with strong types. See [rust-crate-release](https://github.com/dblock/rust-crate-release) and [ruby-gem-release](https://github.com/dblock/ruby-gem-release) for similar projects in the Rust and Ruby ecosystems.
+Implements [Releases as Code](https://code.dblock.org/2026/11/12/releases-as-code.html) for JavaScript packages: a GitHub Actions workflow tests and lints your package, publishes it to npm, optionally updates the changelog, creates a Git tag and GitHub Release, and prepares the next version. Workflows are composed from strongly typed classes. Similar projects: [rust-crate-release](https://github.com/dblock/rust-crate-release) and [ruby-gem-release](https://github.com/dblock/ruby-gem-release).
 
 ## Installation
 
-Requires Node.js 22.14+ and npm 11.5.1+; the release workflow defaults to Node.js 26/npm 12.
+Requires Node.js 22.14+ and npm 11.5.1+; the release workflow defaults to Node.js 26 and npm 12.
 
 ```sh
-npm install --save-dev --save-exact npm-package-release@0.3.0
+npm install --save-dev --save-exact npm-package-release@0.6.0
 ```
 
-The CLI is `npr`, but do not install the unrelated npm package `npr`.
+The CLI is `npr`; do not install the unrelated npm package named `npr`.
 
 ## Usage
 
 ### 1. Configure Your Package
 
-Create `npr.config.js`:
+Create `npr.config.js` (`npr.config.mjs` in CommonJS projects, and set the workflow's `config` input to match):
 
 ```js
 import { KeepAChangelog, ReleaseWorkflow } from "npm-package-release";
@@ -32,11 +32,11 @@ export default new ReleaseWorkflow({
 });
 ```
 
-Use a numeric package version, a GitHub `repository` URL, and a `CHANGELOG.md` with `## [Unreleased]` and real notes. `KeepAChangelog` is also the default when omitted. Default validation runs `npm test` and `npm run lint`. For CommonJS projects, use `npr.config.mjs` and set the workflow's `config` input accordingly.
+Your package needs a numeric version, a GitHub `repository` URL, and a `CHANGELOG.md` with real notes under `## [Unreleased]`. `KeepAChangelog` is the default when omitted. By default, validation runs `npm test` and `npm run lint`.
 
 ### 2. Add the Release Workflow
 
-Add `.github/workflows/release.yml` using the [caller example](examples/release.yml):
+Add `.github/workflows/release.yml` (see the [caller example](examples/release.yml)):
 
 ```yaml
 name: Release
@@ -55,18 +55,36 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.3.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
     with:
       version: ${{ inputs.version }}
 ```
 
-Merge the caller and locked development dependency into your default branch. Upgrade the package and pinned workflow together.
+Merge it and the locked development dependency into your default branch. Always upgrade the package and the pinned workflow together. Branch rules must let the workflow push release commits and tags; see [Configure GitHub](docs/usage.md#4-configure-github).
 
 ### 3. Enable Trusted Publishing
 
-In **your GitHub repository → Settings → Environments**, create `release`, restrict it to your default branch, and optionally require maintainer approval. Branch rules must allow release commits/tags to be pushed; see [setup and branch permissions](docs/usage.md#new-project-setup).
+The workflow publishes with an npm trusted publisher, so you need no npm token or `NODE_AUTH_TOKEN`. GitHub creates the `release` environment on the first run. A new publisher expires unless it publishes within [two days](https://docs.npmjs.com/trusted-publishers/), so do this when you are ready to release. npm prompts for 2FA in your terminal or browser.
 
-**New npm package:** First [publish a tested archive manually](docs/usage.md#1-publish-once-manually). After verifying the first release, open your package on the [npm website](https://www.npmjs.com), select **Settings → Trusted publishing**, add a **GitHub Actions** publisher, and set:
+For a **new npm package**, npm needs the name to exist first. `npr bootstrap` reserves it with an empty [`0.0.0` placeholder](docs/usage.md#3-reserve-the-package-name) and configures the publisher (`npr reserve` and `npr trust` run the steps separately):
+
+```sh
+npm exec --offline -- npr bootstrap --dry-run
+npm login --registry=https://registry.npmjs.org
+npm exec --offline -- npr bootstrap
+```
+
+Keep your first real version, such as `0.1.0`, unpublished in `package.json`; the workflow publishes it.
+
+For an **existing npm package**, configure the publisher:
+
+```sh
+npm exec --offline -- npr trust --dry-run
+npm login --registry=https://registry.npmjs.org
+npm exec --offline -- npr trust
+```
+
+Check that `npm trust list` shows your repository, `release.yml`, environment `release`, and direct publishing. Alternatively, on the [npm website](https://www.npmjs.com) open your package's **Settings → Trusted publishing** and add a **GitHub Actions** publisher:
 
 | Field | Value |
 | --- | --- |
@@ -74,9 +92,9 @@ In **your GitHub repository → Settings → Environments**, create `release`, r
 | Repository | Your package's repository, not this tool's repository. |
 | Workflow filename | `release.yml`, the caller filename only. |
 | Environment name | `release`. |
-| Allowed actions | Enable direct `npm publish`, not stage-only. |
+| Allowed actions | Direct `npm publish`, not stage-only. |
 
-No npm publish token or `NODE_AUTH_TOKEN` is needed. A new publisher must successfully publish within [two days](https://docs.npmjs.com/trusted-publishers/) or expire; configure it when you are ready to release.
+The npm publisher does not check branches. Optionally [restrict the release environment](docs/usage.md#restrict-the-release-environment) to your default branch.
 
 ### 4. Make a Release
 
@@ -86,15 +104,26 @@ Review your changes, run tests, and dispatch from your default branch:
 gh workflow run release.yml
 ```
 
-This publishes the checked-in version and prepares the next patch version. After a manual first publication, select a new unpublished version; pass `-f version=0.1.1` to override the checked-in version. Verify the run summary, registry version/checksums, and GitHub Release. Inspect [recovery artifacts](docs/recovery.md) before retrying a failed run.
+This publishes the checked-in version and prepares the next patch version; pass `-f version=0.2.0` to choose another version. Verify the run summary, the registry version and checksums, and the GitHub Release. Inspect [recovery artifacts](docs/recovery.md) before retrying a failed run.
 
-## Configuration
+For a new package, [deprecate the `0.0.0` placeholder](docs/usage.md#deprecate-the-placeholder) after the first release if `npr reserve` could not.
 
-See [Detailed Usage](docs/usage.md) for CLI/API commands and defaults; [Changelog Templates](docs/changelogs.md) for contribution prompts and categories; [Lifecycle Hooks](docs/hooks.md) for ordered stage extensions; [Composable Workflows](docs/workflows.md) for custom classes and services; [Version References](docs/usage.md#version-references) for files such as manifests and install snippets; [Releases Without a Registry](docs/usage.md#releases-without-a-registry) [Zip Archives](docs/usage.md#zip-archives) for projects, such as browser extensions, released only as GitHub Releases; [GitHub Actions Releases](docs/usage.md#github-actions-releases) for JavaScript actions whose release tags point at build commits, with optional [Floating Tags](docs/usage.md#floating-tags); and [Semantic Releases](docs/semantic.md) for opt-in Conventional Commits versioning and generated notes.
+## Documentation
+
+- [Detailed Usage](docs/usage.md): CLI, API, configuration, and defaults, including [Version References](docs/usage.md#version-references), [Releases Without a Registry](docs/usage.md#releases-without-a-registry) such as [Zip Archives](docs/usage.md#zip-archives), and [GitHub Actions Releases](docs/usage.md#github-actions-releases) with optional [Floating Tags](docs/usage.md#floating-tags).
+- [Changelog Templates](docs/changelogs.md): contribution prompts and categories.
+- [Semantic Releases](docs/semantic.md): opt-in Conventional Commits versioning and generated notes.
+- [Lifecycle Hooks](docs/hooks.md) and the [Lifecycle Hook Example](examples/lifecycle-hooks/README.md): ordered stage extensions.
+- [Updating Markdown Sections](docs/markdown.md): edit README sections during a release.
+- [Composable Workflows](docs/workflows.md): custom classes and services.
+- [Execution Providers and Contexts](docs/execution.md): lifecycle reporting.
+- [Testing Custom Workflows](docs/testing.md): test a release configuration locally.
+- [Recovery and Reconciliation](docs/recovery.md): retrying failed releases.
+- [Upgrading](UPGRADING.md): migration steps between versions.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [DESIGN.md](DESIGN.md), [CHANGELOG.md](CHANGELOG.md), [RELEASING.md](RELEASING.md), [UPGRADING.md](UPGRADING.md), [AGENTS.md](AGENTS.md), [Detailed Usage](docs/usage.md), [Changelog Templates](docs/changelogs.md), [Updating Markdown Sections](docs/markdown.md), [Testing Custom Workflows](docs/testing.md), the [Lifecycle Hook Example](examples/lifecycle-hooks/README.md), [Lifecycle Hooks](docs/hooks.md), [Composable Workflows](docs/workflows.md), [Execution Providers and Contexts](docs/execution.md), [Recovery and Reconciliation](docs/recovery.md), and [Semantic Releases](docs/semantic.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [DESIGN.md](DESIGN.md), [CHANGELOG.md](CHANGELOG.md), [RELEASING.md](RELEASING.md), [UPGRADING.md](UPGRADING.md), [AGENTS.md](AGENTS.md), and the documentation above.
 
 ## License
 

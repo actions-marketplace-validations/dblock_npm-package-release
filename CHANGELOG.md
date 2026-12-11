@@ -1,8 +1,31 @@
 # Changelog
 
-## 0.3.1 (Next)
+## 0.6.1 (Next)
 
 - Your contribution here.
+
+## 0.6.0 (2026/12/04)
+
+- [#74](https://github.com/dblock/npm-package-release/pull/74): Release several projects with one version with `projects`, such as `GitHubAction` with an `NpmPackage` packed from its build commit, so one release ships actions and a command-line tool - [@dblock](https://github.com/dblock).
+- [#75](https://github.com/dblock/npm-package-release/pull/75): Choose the next development version with a `development` policy, `new PatchDevelopment()` by default or `null` to release without a next-development commit, replacing `SemanticReleaseWorkflow`'s `nextDevelopment` boolean - [@dblock](https://github.com/dblock).
+- [#76](https://github.com/dblock/npm-package-release/pull/76): Simplify the documentation, leading each page with what to do and moving internals to DESIGN - [@dblock](https://github.com/dblock).
+
+## 0.5.0 (2026/12/04)
+
+- [#63](https://github.com/dblock/npm-package-release/pull/63): Document `gh api` commands that restrict the `release` environment to the default branch, with separate README sections for new and existing npm packages - [@dblock](https://github.com/dblock).
+- [#64](https://github.com/dblock/npm-package-release/pull/64): Document that `npr reserve` may not deprecate the `0.0.0` placeholder while npm is still processing a new package, and how to deprecate it after the first release - [@dblock](https://github.com/dblock).
+- [#66](https://github.com/dblock/npm-package-release/pull/66): Let the new-package commands run unchanged from a package checkout by reading the default branch, repository, package name, and version from `gh` and `package.json` instead of hard-coding `master` and placeholders - [@dblock](https://github.com/dblock).
+- [#67](https://github.com/dblock/npm-package-release/pull/67): Make the detailed usage guide self-contained by copying the installation, configuration, and release workflow steps instead of referring to the README - [@dblock](https://github.com/dblock).
+- [#68](https://github.com/dblock/npm-package-release/pull/68): Reject `versionReferences` and `releaseReferences` that select files under `.github/workflows/`, which a workflow's `GITHUB_TOKEN` cannot push, when the workflow is constructed and before references are written - [@dblock](https://github.com/dblock).
+- [#59](https://github.com/dblock/npm-package-release/pull/59): Run every Test environment as runtime-balanced shards with testlanes, merging shard coverage for Coveralls; Test no longer uses local claims - [@dblock](https://github.com/dblock).
+- [#69](https://github.com/dblock/npm-package-release/pull/69): Split the release tests into three files so testlanes can balance them across shards; on Windows they took more than 100 seconds in one file - [@dblock](https://github.com/dblock).
+- [#71](https://github.com/dblock/npm-package-release/pull/71): Update testlanes to 0.3.0, which has no separate planning job, cutting the Test workflow from 380 to 261 seconds - [@dblock](https://github.com/dblock).
+- [#72](https://github.com/dblock/npm-package-release/pull/72): Release several JavaScript actions from one repository with the `GitHubAction` option `actions`, which lists the directories that hold each action's metadata; `ActionBuild.metadata` is now a list of paths - [@dblock](https://github.com/dblock).
+
+## 0.4.0 (2026/11/26)
+
+- [#60](https://github.com/dblock/npm-package-release/pull/60): Document reserving a new package name with a `0.0.0` placeholder so the release workflow publishes the first real version through Trusted Publishing instead of a manual first release - [@dblock](https://github.com/dblock).
+- [#61](https://github.com/dblock/npm-package-release/pull/61): Add `npr reserve`, `npr trust`, and `npr bootstrap` to publish a deprecated `0.0.0` placeholder for a new npm name and configure GitHub Actions Trusted Publishing, with `--dry-run` previews - [@dblock](https://github.com/dblock).
 
 ## 0.3.0 (2026/11/25)
 

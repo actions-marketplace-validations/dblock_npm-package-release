@@ -12,12 +12,12 @@ import type { ExecutionContext, ExecutionProvider } from "./execution.js";
 import type { Step } from "./workflow.js";
 import type { ReleaseConfig, ReleaseOptions, ReleaseState, VerifyOptions } from "./contracts.js";
 import {
-  DirectoryReleaseStore, HookValidator, NumericPatchVersions, RegistryVisibility,
+  DirectoryReleaseStore, HookValidator, NumericPatchVersions, RegistryVisibility, releaseArtifacts,
 } from "./services.js";
 import {
   InitializeRelease, PrepareRelease, ValidateRelease, CommitRelease, BuildArtifact, PublishArtifact,
   PushRelease, CreateHostedRelease, MoveFloatingTags, PrepareNextVersion, VerifyRelease, ReleaseObserver,
-  artifactDirectory, floatingTagOptions, referenceOptions, scopedCommand, validateDestinations, verifyRetained,
+  artifactDirectory, developmentOptions, floatingTagOptions, referenceOptions, scopedCommand, validateDestinations, verifyRetained,
 } from "./steps.js";
 import type { BuiltRelease, PreparedRelease } from "./steps.js";
 
@@ -25,11 +25,11 @@ export function prepareRelease(workflow: Workflow<ReleaseOptions, PreparedReleas
   return workflow.then(new ValidateRelease()).then(new CommitRelease()).then(new BuildArtifact());
 }
 
-export function finishRelease(workflow: Workflow<ReleaseOptions, BuiltRelease>, nextDevelopment = true,
-  floatingTags = false): Workflow<ReleaseOptions, ReleaseState> {
+export function finishRelease(workflow: Workflow<ReleaseOptions, BuiltRelease>,
+  config: Pick<ReleaseConfig, "development" | "floatingTags">): Workflow<ReleaseOptions, ReleaseState> {
   const created = workflow.then(new PublishArtifact()).then(new PushRelease()).then(new CreateHostedRelease());
-  const hosted = floatingTags ? created.then(new MoveFloatingTags()) : created;
-  return nextDevelopment ? hosted.then(new PrepareNextVersion()).then(new VerifyRelease()) : hosted.then(new VerifyRelease());
+  const hosted = config.floatingTags !== undefined ? created.then(new MoveFloatingTags()) : created;
+  return config.development ? hosted.then(new PrepareNextVersion()).then(new VerifyRelease()) : hosted.then(new VerifyRelease());
 }
 
 export class ReleaseWorkflow implements Step<ReleaseOptions, ReleaseState> {
@@ -39,12 +39,14 @@ export class ReleaseWorkflow implements Step<ReleaseOptions, ReleaseState> {
 
   constructor(private readonly config: ReleaseConfig = {}) {
     validateDestinations(config);
-    config = Object.freeze({ ...config, ...referenceOptions(config), ...floatingTagOptions(config) });
+    config = Object.freeze({
+      ...config, ...referenceOptions(config), ...floatingTagOptions(config), ...developmentOptions(config),
+    });
     this.config = config;
     this.preparation = prepareRelease(Workflow.start<ReleaseOptions>(new ReleaseObserver(), config.provider)
       .then(new InitializeRelease(config))
       .then(new PrepareRelease()));
-    this.workflow = finishRelease(this.preparation, true, config.floatingTags !== undefined);
+    this.workflow = finishRelease(this.preparation, config);
   }
 
   async run(options: ReleaseOptions = {}, execution?: ExecutionContext, provider?: ExecutionProvider): Promise<ReleaseState> {
@@ -86,10 +88,12 @@ export async function verify({
   const state = await store.read();
   const npm = new NpmPackage(cwd, execute);
   const publisher = state.registry === false ? null : services.publisher || npm;
+  const projects = services.projects ?? (services.project ? [services.project] : releaseArtifacts(state).map((artifact) =>
+    artifact?.commit !== undefined ? new GitHubAction({ cwd, run: execute, env })
+      : artifact?.filename?.endsWith(".zip") ? new ZipArchive({ cwd, run: execute, env }) : npm));
   return verifyRetained(log, provider, {
     repository: services.repository || new Git(execute, { branch: state.branch, remote: state.remote }),
-    project: services.project || (state.artifact?.commit !== undefined ? new GitHubAction({ cwd, run: execute, env })
-      : state.artifact?.filename?.endsWith(".zip") ? new ZipArchive({ cwd, run: execute, env }) : npm), publisher, store,
+    project: projects[0] ?? npm, projects, publisher, store,
     verifier: publisher ? services.verifier || new RegistryVisibility(publisher) : null,
     changelog: services.changelog || null, host: services.host || null,
     validator: services.validator || new HookValidator(), versions: services.versions || new NumericPatchVersions(),
