@@ -19,7 +19,7 @@ Run these steps from a checkout of **your package's repository** with Node.js 26
 Install the tool as an exact development dependency and commit the lockfile:
 
 ```sh
-npm install --save-dev --save-exact npm-package-release@0.6.0
+npm install --save-dev --save-exact npm-package-release@0.7.0
 ```
 
 Create `npr.config.js`:
@@ -56,7 +56,7 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.7.0
     with:
       version: ${{ inputs.version }}
 ```
@@ -567,7 +567,7 @@ jobs:
           overwrite: true
   release:
     needs: binaries
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.7.0
 ```
 
 The earlier jobs build the dispatched commit, before the release commit, so release the version already in `package.json`, and do not let their files depend on what the release edits, such as the changelog. The release retains and checks the downloaded files, but cannot prove which source an earlier job built them from. Give the files of different artifacts different names. A release fails when two artifacts of the run share a name, so upload with `overwrite: true`: re-running all jobs then replaces each artifact instead of adding another.
@@ -709,7 +709,7 @@ concurrency:
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.7.0
     with:
       version: ${{ github.event_name == 'workflow_run' && 'next' || inputs.version }}
 ```
@@ -754,7 +754,7 @@ await verify();
 
 ## GitHub Actions
 
-The [step 2](#2-add-the-release-workflow) caller runs the reusable `release.yml` at a tag matching your installed `npm-package-release@0.6.0`. Inputs:
+The [step 2](#2-add-the-release-workflow) caller runs the reusable `release.yml` at a tag matching your installed `npm-package-release@0.7.0`. Inputs:
 
 | Input | Default |
 | --- | --- |
@@ -803,7 +803,7 @@ on:
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.7.0
     with:
       dry-run: ${{ inputs.dry-run }}
 ```
@@ -838,7 +838,7 @@ permissions:
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.7.0
     with:
       attestations: build-provenance
 ```
@@ -857,7 +857,7 @@ Anyone can also check a downloaded file with `gh attestation verify example-1.0.
 
 ### Composite Action
 
-For step-based integration, adapt the [composite action example](../examples/action-release.yml) using `dblock/npm-package-release@v0.6.0` with inputs `config`, `version`, `timezone`, and `attestations`. With `attestations: build-provenance`, grant `attestations: write` as well. Your workflow must check out the dispatched branch with full history, set up Node.js and npm, install dependencies, configure Git identity, and provide the manual-dispatch guard, `release` environment, `actions: read` (only for [artifact downloads](#download-files-built-elsewhere)), `contents: write`, and `id-token: write` permissions, and non-canceling concurrency. For a [channel build](#pre-release-channels) after CI, check out `github.event.workflow_run.head_sha` instead, run only when `github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch && github.event.workflow_run.head_repository.full_name == github.repository`, and use a concurrency group per channel. Check the branch before any step runs code from the checkout, because `github.ref` is the default branch for every `workflow_run`.
+For step-based integration, adapt the [composite action example](../examples/action-release.yml) using `dblock/npm-package-release@v0.7.0` with inputs `config`, `version`, `timezone`, and `attestations`. With `attestations: build-provenance`, grant `attestations: write` as well. Your workflow must check out the dispatched branch with full history, set up Node.js and npm, install dependencies, configure Git identity, and provide the manual-dispatch guard, `release` environment, `actions: read` (only for [artifact downloads](#download-files-built-elsewhere)), `contents: write`, and `id-token: write` permissions, and non-canceling concurrency. For a [channel build](#pre-release-channels) after CI, check out `github.event.workflow_run.head_sha` instead, run only when `github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch && github.event.workflow_run.head_repository.full_name == github.repository`, and use a concurrency group per channel. Check the branch before any step runs code from the checkout, because `github.ref` is the default branch for every `workflow_run`.
 
 ## Recovery
 

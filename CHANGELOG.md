@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 (Next)
+
+- Your contribution here.
+
 ## 0.7.0 (2026/12/19)
 
 - [#81](https://github.com/dblock/npm-package-release/pull/81): Release patches from maintenance branches listed in `branches`, published with the `release-BRANCH` dist-tag or `distTag` and a GitHub Release that is not marked latest; the reusable workflow checks out the dispatched branch - [@dblock](https://github.com/dblock).
