@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (Next)
+## 0.7.0 (2026/12/19)
 
 - [#81](https://github.com/dblock/npm-package-release/pull/81): Release patches from maintenance branches listed in `branches`, published with the `release-BRANCH` dist-tag or `distTag` and a GitHub Release that is not marked latest; the reusable workflow checks out the dispatched branch - [@dblock](https://github.com/dblock).
 - [#82](https://github.com/dblock/npm-package-release/pull/82): Publish GitHub's generated pull request notes instead of a changelog file with `changelog: new GitHubReleaseNotes()`, generated once during preparation and reused by publication and retries in the same job - [@dblock](https://github.com/dblock).
@@ -19,7 +19,6 @@
 - [#97](https://github.com/dblock/npm-package-release/pull/97): Replace the reusable workflow's `build: true` input with `build-command`, such as `npm run build`; see [UPGRADING](UPGRADING.md#build-command) - [@dblock](https://github.com/dblock).
 - [#98](https://github.com/dblock/npm-package-release/pull/98): Attach a test downloader, such as `TestGitHubDownloader`, with `withDownloader(config, downloader)` from `npm-package-release/testing`; releases always download from GitHub - [@dblock](https://github.com/dblock).
 - [#99](https://github.com/dblock/npm-package-release/pull/99): Clear inherited `NPR_` variables, such as `NPR_ARTIFACT_ID`, in the release test fixtures, so a self-release can run its tests in the publish step - [@dblock](https://github.com/dblock).
-- Your contribution here.
 
 ## 0.6.0 (2026/12/04)
 
