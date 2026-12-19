@@ -1,7 +1,8 @@
 import metadata from "../package.json" with { type: "json" };
 
 export const version = metadata.version;
-export { release, verify, prepare } from "./release.js";
+export { release, verify, prepare, preflight } from "./release.js";
+export type { PreflightOptions, PreflightReport } from "./preflight.js";
 export { releaseChangelog, nextChangelog } from "./changelog.js";
 export type { ChangelogTemplate } from "./changelog.js";
 export { MarkdownSection } from "./markdown.js";
@@ -22,6 +23,16 @@ export { Git, buildCommitMessage, floatingTagNames } from "./git.js";
 export { NpmPackage } from "./package.js";
 export { bootstrap, reserve, trust } from "./bootstrap.js";
 export type { BootstrapOptions, InteractiveCommand } from "./bootstrap.js";
+export { ReleaseAssets } from "./assets.js";
+export type { ReleaseAssetsOptions, ReleaseAssetFile, ReleaseAssetInventory } from "./assets.js";
+export { ArtifactDownload, Download, ReleaseAssetDownload, UrlDownload } from "./download.js";
+export type {
+  DownloadedFile, Downloader, DownloadRecordFile, DownloadWriter,
+} from "./download.js";
+export { CHANNEL_DESTINATIONS, Channel } from "./channel.js";
+export type { ChannelDestination } from "./channel.js";
+export { ATTESTATION_KINDS, ATTESTATION_SUBJECTS, attestationKinds } from "./attestation.js";
+export type { AttestationKind, AttestationSubject, ReleaseAttestation } from "./attestation.js";
 export { ZipArchive } from "./zip.js";
 export type { ZipArchiveOptions, ZipEntry } from "./zip.js";
 export { GitHubAction, actionEntryPoints } from "./action.js";
@@ -31,8 +42,8 @@ export {
   GitHubReleaseHost, GitHubReleaseNotes, HookValidator, DirectoryReleaseStore, RegistryVisibility,
 } from "./services.js";
 export {
-  InitializeRelease, PrepareRelease, ValidateRelease, CommitRelease, BuildArtifact, PublishArtifact,
-  PushRelease, CreateHostedRelease, MoveFloatingTags, PrepareNextVersion, VerifyRelease, ReleaseRuntime, ReleaseObserver,
+  InitializeRelease, PrepareRelease, ValidateRelease, CommitRelease, DownloadFiles, BuildAssets, BuildArtifact, VerifyPreservedRelease,
+  RecordAttestation, PublishArtifact, PushRelease, CreateHostedRelease, MoveFloatingTags, PruneChannelBuilds, PrepareNextVersion, VerifyRelease, ReleaseRuntime, ReleaseObserver,
 } from "./steps.js";
 export type {
   ReleaseContext, InitializedRelease, PreparedRelease, ValidatedRelease, CommittedRelease, BuiltRelease,

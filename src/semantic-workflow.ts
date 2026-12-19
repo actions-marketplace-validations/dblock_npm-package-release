@@ -1,3 +1,4 @@
+import { namesChannel } from "./channel.js";
 import process from "node:process";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -7,11 +8,13 @@ import { Workflow } from "./workflow.js";
 import { GitHubAction } from "./action.js";
 import { prepareRelease, finishRelease } from "./release.js";
 import { lifecycleOptions } from "./lifecycle.js";
+import { preflight } from "./preflight.js";
+import type { PreflightOptions, PreflightReport } from "./preflight.js";
 import { snapshot } from "./services.js";
-import { GitHistory, SemanticRelease, SemanticDecision, semanticPlan } from "./semantic.js";
+import { GitHistory, SemanticRelease, SemanticDecision, prereleaseVersion, semanticPlan } from "./semantic.js";
 import {
   InitializeRelease, PrepareRelease,
-  ReleaseRuntime, ReleaseObserver, configuredProjects, developmentOptions, floatingTagOptions, referenceOptions, scopedCommand, validateDestinations,
+  ReleaseRuntime, ReleaseObserver, configuredProjects, developmentOptions, downloadOptions, generatedOptions, floatingTagOptions, referenceOptions, scopedCommand, validateDestinations,
 } from "./steps.js";
 import type { Step } from "./workflow.js";
 import type { ExecutionContext, ExecutionProvider } from "./execution.js";
@@ -30,6 +33,7 @@ export class AnalyzeSemanticRelease implements Step<ReleaseOptions, AnalyzedRele
   readonly id = "analyze";
   constructor(readonly config: SemanticReleaseConfig = {}) {}
   async run(options: ReleaseOptions): Promise<AnalyzedReleaseOptions> {
+    rejectChannel(options.version);
     const { cwd = process.cwd(), run = command, env = process.env } = options;
     const execute = scopedCommand(cwd, run, this.config.timezone || "UTC", "analyze", env);
     const head = env.NPR_SOURCE_COMMIT || (await execute("git", ["rev-parse", "HEAD"])).trim();
@@ -62,6 +66,11 @@ export class GeneratedChangelog implements Changelog {
   async next(): Promise<void> {}
 }
 
+/** Semantic releases choose numeric versions, so a version naming a channel, such as next, fails. */
+function rejectChannel(version: string | undefined): void {
+  if (namesChannel(version?.trim())) throw new Error("SemanticReleaseWorkflow does not support prerelease channels; use ReleaseWorkflow.");
+}
+
 function numericNotesOnly(config: SemanticReleaseConfig): void {
   if (typeof config?.changelog?.generate === "function") {
     throw new Error("SemanticReleaseWorkflow does not support changelogs that generate notes, such as GitHubReleaseNotes; use ReleaseWorkflow.");
@@ -72,6 +81,12 @@ function defaultBranchOnly(config: SemanticReleaseConfig): void {
   if (config && typeof config === "object" && (config.branches !== undefined || config.distTag !== undefined)) {
     throw new Error("SemanticReleaseWorkflow does not support branches: it releases only from the default branch.");
   }
+  if (config && typeof config === "object" && config.prereleaseDistTag !== undefined) {
+    throw new Error("SemanticReleaseWorkflow does not support prereleases; use ReleaseWorkflow.");
+  }
+  if (config && typeof config === "object" && config.channels !== undefined) {
+    throw new Error("SemanticReleaseWorkflow does not support prerelease channels; use ReleaseWorkflow.");
+  }
 }
 
 export class InitializeSemanticRelease implements Step<AnalyzedReleaseOptions, InitializedRelease> {
@@ -80,6 +95,7 @@ export class InitializeSemanticRelease implements Step<AnalyzedReleaseOptions, I
   async run(options: AnalyzedReleaseOptions, execution?: ExecutionContext, provider?: ExecutionProvider): Promise<InitializedRelease> {
     defaultBranchOnly(this.config);
     numericNotesOnly(this.config);
+    rejectChannel(options.version);
     const { analysis } = options;
     if (!analysis.releasable) throw new Error("Nothing to release: no release-eligible commits.");
     const { cwd = process.cwd(), run = command, env = process.env } = options;
@@ -90,6 +106,9 @@ export class InitializeSemanticRelease implements Step<AnalyzedReleaseOptions, I
       ...this.config, ...developmentOptions(this.config, null), changelog: this.config.changelog === undefined ? new GeneratedChangelog(analysis) : this.config.changelog,
     };
     const input = await new InitializeRelease(config).run({ ...options, version: analysis.version! }, execution, provider);
+    if (prereleaseVersion(input.state.previousVersion)) {
+      throw new Error("Semantic releases do not support prerelease versions; set a numeric package version, or use ReleaseWorkflow.");
+    }
     analysis.check(input.state.initialCommit, input.state.version);
     const state = snapshot({
       ...input.state, semantic: semanticPlan({ decision: analysis }),
@@ -127,14 +146,14 @@ export class SemanticReleaseWorkflow implements Step<ReleaseOptions, ReleaseStat
       throw new Error("SemanticReleaseWorkflow does not support GitHubAction: its release tags are not on the default branch history.");
     }
     config = Object.freeze({
-      ...config, ...referenceOptions(config), ...floatingTagOptions(config), ...developmentOptions(config, null),
+      ...config, ...referenceOptions(config), ...floatingTagOptions(config), ...developmentOptions(config, null), ...downloadOptions(config), ...generatedOptions(config),
     });
     this.config = config;
     this.preparation = prepareRelease(Workflow.start<ReleaseOptions>(new ReleaseObserver(), config.provider)
       .then(new AnalyzeSemanticRelease(config))
       .then(new InitializeSemanticRelease(config))
       .then(new PrepareRelease())
-      .then(new ValidateSemanticDecision()));
+      .then(new ValidateSemanticDecision()), config);
     this.workflow = finishRelease(this.preparation, config);
   }
 
@@ -143,5 +162,11 @@ export class SemanticReleaseWorkflow implements Step<ReleaseOptions, ReleaseStat
   }
   async prepare(options: ReleaseOptions = {}): Promise<BuiltRelease> {
     return this.preparation.run(lifecycleOptions(this.config, options, false));
+  }
+
+  /** Check release prerequisites without changes; the release tag is unknown until analysis, so tag rules are skipped. */
+  async preflight(options: PreflightOptions = {}): Promise<PreflightReport> {
+    rejectChannel(options.version);
+    return preflight(this.config, options, { semantic: true });
   }
 }

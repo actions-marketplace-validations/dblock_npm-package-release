@@ -7,6 +7,8 @@ import { HookValidator, IntrideaChangelog, LifecycleHooks, ReleaseWorkflow } fro
 class UpdateDocumentationPins {
   id = "update-documentation-pins";
   async run({ context: { cwd, releasedVersion } }) {
+    // Documentation pins the last stable release.
+    if (releasedVersion.includes("-")) return;
     let entries = [];
     try { entries = await readdir(join(cwd, "docs"), { recursive: true, withFileTypes: true }); } catch (error) {
       if (error.code !== "ENOENT") throw error;
@@ -27,6 +29,8 @@ class UpdateDocumentationPins {
 
 export default new ReleaseWorkflow({
   changelog: new IntrideaChangelog(),
+  // TypeScript compiles into ignored dist/; every other packed file must match Git at the release commit.
+  generated: ["dist/**"],
   hooks: new LifecycleHooks().after("next", new UpdateDocumentationPins()),
   validator: new HookValidator({ async validateArtifact({ consumer, version, run }) {
     await run(process.execPath, ["--input-type=module", "--eval", `

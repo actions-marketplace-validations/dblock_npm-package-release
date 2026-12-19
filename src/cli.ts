@@ -3,20 +3,24 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { bootstrap, reserve, trust } from "./bootstrap.js";
-import { release, verify, prepare } from "./release.js";
+import { release, verify, prepare, preflight } from "./release.js";
 import { version } from "./index.js";
+import { attestationKinds } from "./attestation.js";
 
 export const help = `Usage: npr [--help | --version]
-       npr release [--config npr.config.js] [--version X.Y.Z] [--artifacts PATH]
-       npr prepare [--config npr.config.js] [--version X.Y.Z] [--artifacts PATH]
-       npr verify [--artifacts PATH]
+       npr release [--config npr.config.js] [--version X.Y.Z|CHANNEL] [--artifacts PATH]
+       npr prepare [--config npr.config.js] [--version X.Y.Z|CHANNEL] [--artifacts PATH]
+       npr preflight [--config npr.config.js] [--version X.Y.Z|CHANNEL]
+       npr verify [--artifacts PATH] [--attestations build-provenance [--repo OWNER/REPO]]
        npr reserve [--name NAME] [--license SPDX] [--dry-run]
        npr trust [--name NAME] [--repo OWNER/REPO] [--file release.yml] [--env release] [--dry-run]
        npr bootstrap [--name NAME] [--license SPDX] [--repo OWNER/REPO] [--file release.yml] [--env release] [--dry-run]
 
 Release publishes to npm, unless configured without a registry, and pushes Git commits/tags.
-Verify never publishes.
+Verify never publishes. With --attestations build-provenance, it also checks each released file with gh attestation verify.
+Preflight checks the checkout, npm Trusted Publishing, push access, and repository rules without changing anything.
 Prepare validates and preserves artifacts without publishing. Release reconciles the current checkout.
+A --version naming a declared channel, such as next, makes a build such as X.Y.Z-next.N that is tagged but not committed.
 Reserve publishes an empty, deprecated 0.0.0 placeholder for an unpublished npm name.
 Trust configures GitHub Actions Trusted Publishing for an existing npm package.
 Bootstrap reserves a new name, then configures Trusted Publishing.
@@ -61,19 +65,26 @@ export async function main(args = process.argv.slice(2)) {
   }
   const [action, ...flags] = args;
   if (Object.hasOwn(setup, action)) return await runSetup(action as Setup, flags);
-  if (!["release", "prepare", "verify"].includes(action)) throw new Error("Unknown arguments. Use npr --help.");
+  if (!["release", "prepare", "preflight", "verify"].includes(action)) throw new Error("Unknown arguments. Use npr --help.");
   const { values, positionals } = parseArgs({
     args: flags,
     options: {
-      artifacts: { type: "string" },
+      ...(action !== "preflight" ? { artifacts: { type: "string" } } : {}),
       ...(action !== "verify" ? { config: { type: "string", default: "npr.config.js" } } : {}),
-      ...(["release", "prepare"].includes(action) ? { version: { type: "string" } } : {}),
+      ...(["release", "prepare", "preflight"].includes(action) ? { version: { type: "string" } } : {}),
+      ...(action === "verify" ? { attestations: { type: "string" }, repo: { type: "string" } } : {}),
     },
     allowPositionals: true,
   });
   if (positionals.length) throw new Error("Unexpected positional arguments.");
-  if (action === "verify") return await verify({ artifacts: values.artifacts as string | undefined });
+  if (action === "verify") {
+    const repo = (values.repo as string | undefined)?.trim() || undefined;
+    const attestations = attestationKinds(values.attestations as string | undefined);
+    if (repo !== undefined && !attestations.length) throw new Error("--repo applies to --attestations.");
+    return await verify({ artifacts: values.artifacts as string | undefined, attestations, ...(repo === undefined ? {} : { repository: repo }) });
+  }
   const { default: config } = await import(pathToFileURL(resolve(values.config as string)).href);
+  if (action === "preflight") return void await preflight(config, { version: values.version as string | undefined });
   const options = { version: values.version as string | undefined, artifacts: values.artifacts as string | undefined };
   if (action === "prepare") return await prepare(config, options);
   return await release(config, options);

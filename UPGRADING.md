@@ -14,11 +14,55 @@ export default new ReleaseWorkflow({ changelog: new GitHubReleaseNotes() });
 
 Preparation then calls GitHub with the `GH_TOKEN` that both Actions interfaces already pass to it, and leaves any changelog file untouched. See [GitHub Release Notes](docs/changelogs.md#github-release-notes). Existing configurations are unchanged. The SDK changes are additive: `Changelog` gains an optional `generate` method, `release` may receive `notes`, and `ReleaseRuntime` takes an optional trailing `generatedNotes` argument.
 
+### Package Contents
+
+Every file in the npm tarball must now match Git at the release commit. If your package ships build output that Git ignores, such as a compiled `dist/`, list it in `generated`, or the release fails before tagging or publishing with the files to add:
+
+```js
+import { ReleaseWorkflow } from "npm-package-release";
+
+export default new ReleaseWorkflow({ generated: ["dist/**"] });
+```
+
+Files under `download` directories need no entry. See [Package Contents](docs/usage.md#package-contents).
+
+### Release Workflow Permissions
+
+The reusable `release.yml` now needs `actions: read`, so that [artifact downloads](docs/usage.md#download-files-built-elsewhere) and the check of the prepublication upload can read the run's artifacts. It no longer declares permissions of its own and uses the ones your caller grants. So add `actions: read` to your caller's permissions when you upgrade, and keep declaring them: a caller without `permissions` passes the repository's default token permissions to the job. To create [build provenance attestations](docs/usage.md#build-provenance-attestations), also grant `attestations: write`.
+
+```yaml
+permissions:
+  actions: read
+  contents: write
+  id-token: write
+```
+
+Composite action callers need `actions: read` only to download artifacts.
+
+### Version References
+
+A `versionReferences` or `releaseReferences` capture followed by `-` or `+` and a letter or digit now fails, because replacing it would leave a [prerelease](docs/usage.md#prerelease-versions) suffix such as `-rc.1` behind. If a pattern fails, capture the whole version with `(?<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`.
+
+### Build Command
+
+The reusable `release.yml` replaces the `build` boolean input with `build-command`, a shell command run in the same place. Callers that passed `build: true` now pass the command instead:
+
+```yaml
+    with:
+      build-command: npm run build
+```
+
+A caller that still passes `build` fails, because GitHub rejects inputs a reusable workflow doesn't declare. Callers that didn't pass `build` need no change.
+
 ### Release Branch Checks
 
 The reusable `release.yml` now checks out the dispatched branch instead of always the default branch, and no longer skips the job on other branches. The CLI makes the decision: a dispatch from a branch that is not the default, or not listed in [`branches`](docs/usage.md#patch-branches), fails in Prepare Release with `Release checkout must be on the configured default branch.` Nothing changes for releases from the default branch.
 
 If you use the composite action, check out `${{ github.ref }}` as in the [example](examples/action-release.yml) to release from a patch branch. The Actions error for a mismatched dispatch now reads `Actions publication requires manual dispatch from the release branch.`
+
+### Custom Steps After `PrepareNextVersion`
+
+`PrepareNextVersion` passes a [channel build](docs/usage.md#pre-release-channels) through unchanged, so its output is now `NextRelease | HostedRelease | PushedRelease`. A custom step chained after it that accepts only `NextRelease` no longer type-checks. Accept the union, as `VerifyRelease` does, or check `kind` first.
 
 ## 0.5.0 to 0.6.0
 

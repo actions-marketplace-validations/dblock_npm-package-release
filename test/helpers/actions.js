@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import process from "node:process";
@@ -9,17 +10,19 @@ import { selfReleaseFixture } from "./self-release.js";
 import { parse } from "yaml";
 
 // Each entry is a YAML interface, optionally followed by `@BRANCH` to release from that listed maintenance branch,
-// or by `+github-release-notes` to release with GitHub's generated notes instead of a changelog file.
+// or by `+github-release-notes` to release with GitHub's generated notes instead of a changelog file, or by `+channel`
+// to make a `next` channel release of a detached commit after a workflow run.
 export async function checkActions(t, archive, files = [
-  ".github/workflows/release.yml", "action.yml", "action.yml@0-1-stable", "action.yml+github-release-notes",
+  ".github/workflows/release.yml", "action.yml", "action.yml@0-1-stable", "action.yml+github-release-notes", "action.yml+channel",
 ]) {
   for (const entry of files) {
     const [interfaceName, mode] = entry.split("+");
     const [file, branch = "master"] = interfaceName.split("@");
     const githubNotes = mode === "github-release-notes";
+    const channel = mode === "channel";
     const selfRelease = file === ".github/workflows/self-release.yml";
     const semantic = file === ".github/workflows/release.yml";
-    const releasedVersion = semantic ? "1.0.0" : "0.2.0";
+    const releasedVersion = semantic ? "1.0.0" : channel ? "0.1.0-next.1" : "0.2.0";
     const source = await readFile(fileURLToPath(new URL(`../../${file}`, import.meta.url)), "utf8");
     const definition = parse(source);
     let releaseDefinition = definition;
@@ -31,19 +34,48 @@ export async function checkActions(t, archive, files = [
     }
     const steps = file === "action.yml" ? definition.runs.steps : releaseDefinition.jobs.release.steps;
     if (file !== "action.yml") {
-      assert.equal(releaseDefinition.jobs.release.if, "${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' }}");
-      assert.equal(steps[0].with.ref, "${{ github.ref }}");
+      // Releases need a manual dispatch from a branch. A channel release may also follow a push to the default branch, or a
+      // successful CI run for one in this repository, never another branch or a fork.
+      assert.equal(releaseDefinition.jobs.release.if, "${{ (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') || " +
+        "(inputs.version != '' && ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || " +
+        "(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && " +
+        "github.event.workflow_run.head_branch == github.event.repository.default_branch && " +
+        "github.event.workflow_run.head_repository.full_name == github.repository))) }}");
+      assert.equal(steps.find((step) => step.uses?.startsWith("actions/checkout@")).with.ref,
+        "${{ github.event.workflow_run.head_sha || (github.event_name == 'push' && github.sha) || github.ref }}");
+      assert.equal(releaseDefinition.concurrency.group,
+        "npm-package-release-${{ github.repository }}${{ github.event_name != 'workflow_dispatch' && inputs.version != '' && format('-{0}', inputs.version) || '' }}");
     }
     const executable = "npm exec --offline -- npr";
     const preparation = steps.findIndex((step) => step.run?.startsWith(`${executable} prepare `));
     const publicationStep = steps.findIndex((step) => step.run?.startsWith(`${executable} release `));
-    assert.ok(preparation >= 0 && publicationStep === preparation + 2, `Missing prepublication upload in ${file}`);
+    assert.ok(preparation >= 0 && publicationStep === preparation + 3, `Missing prepublication upload in ${file}`);
     const upload = steps[preparation + 1];
+    // Opt-in attestation signs the prepared files after the upload, so a failed attestation publishes nothing.
+    const attest = steps[preparation + 2];
+    assert.equal(attest.uses, "actions/attest@v4.2.2");
+    assert.equal(attest.id, "attest");
+    assert.equal(attest.if, file === "action.yml" ? "${{ contains(inputs.attestations, 'build-provenance') }}" :
+      "${{ contains(inputs.attestations, 'build-provenance') && !inputs.dry-run }}");
+    assert.deepEqual(attest.with, { "subject-checksums": "${{ runner.temp }}/npr-release/attestation-subjects.txt" });
+    // Preflight validates the attestation kinds before anything is built, and publication requires the requested ones.
+    for (const step of [steps[preparation - 1], steps[publicationStep]]) {
+      assert.equal((file === "action.yml" ? step.env : releaseDefinition.jobs.release.env).NPR_ATTESTATIONS, "${{ inputs.attestations }}");
+    }
+    assert.equal(steps[publicationStep].env.NPR_ATTESTATION_ID, "${{ steps.attest.outputs.attestation-id }}");
+    assert.equal(steps[publicationStep].env.NPR_ATTESTATION_URL, "${{ steps.attest.outputs.attestation-url }}");
     assert.match(upload.uses, /^actions\/upload-artifact@/u);
+    assert.equal(upload.id, "preserve");
+    // Publication downloads and checks that upload before it publishes anything.
+    assert.equal(steps[publicationStep].env.NPR_ARTIFACT_ID, "${{ steps.preserve.outputs.artifact-id }}");
     assert.equal(upload.with["if-no-files-found"], "error");
     assert.equal(upload.with["include-hidden-files"], true);
-    assert.equal(upload.if, undefined);
-    assert.equal(steps[publicationStep].if, undefined);
+    // A dry run of the reusable workflow stops after preflight; nothing else changes when a step runs.
+    const gate = file === "action.yml" ? undefined : "${{ !inputs.dry-run }}";
+    for (const index of [preparation, preparation + 1, publicationStep]) assert.equal(steps[index].if, gate);
+    const prerequisites = steps[preparation - 1];
+    assert.equal(prerequisites.run, `${executable} preflight --config "$NPR_CONFIG" --version "$NPR_VERSION"`);
+    assert.equal(prerequisites.if, undefined);
     const fixture = selfRelease ?
       await selfReleaseFixture(t, fileURLToPath(new URL("../../", import.meta.url)), true) :
       await releaseFixture(t);
@@ -60,6 +92,8 @@ export async function checkActions(t, archive, files = [
           'import { SemanticReleaseWorkflow } from "npm-package-release"; export default new SemanticReleaseWorkflow();\n' :
           githubNotes ?
             'import { ReleaseWorkflow, GitHubReleaseNotes } from "npm-package-release"; export default new ReleaseWorkflow({ changelog: new GitHubReleaseNotes() });\n' :
+            channel ?
+              'import { Channel, ReleaseWorkflow, IntrideaChangelog } from "npm-package-release"; export default new ReleaseWorkflow({ changelog: new IntrideaChangelog(), channels: { next: new Channel() } });\n' :
             'import { ReleaseWorkflow, IntrideaChangelog } from "npm-package-release"; export default new ReleaseWorkflow({ changelog: new IntrideaChangelog()' +
               (branch === "master" ? "" : `, branches: ["master", "${branch}"]`) + " });\n");
       // GitHub's notes replace the changelog file, and start after the previous stable release tag.
@@ -76,6 +110,7 @@ export async function checkActions(t, archive, files = [
     const hosted = join(fixture.directory, "hosted.json");
     const generated = join(fixture.directory, "generated-notes.json");
     const notesRequests = join(fixture.directory, "generated-notes-requests.jsonl");
+    const attestationRequests = join(fixture.directory, "attestation-requests.jsonl");
     const notes = "## What's Changed\n\n* Release from pull requests by @dev in https://github.com/npr-test/example/pull/42\n\n" +
       "**Full Changelog**: https://github.com/npr-test/example/compare/v0.1.0...v0.2.0\n";
     await writeFile(generated, JSON.stringify({ body: notes }));
@@ -114,7 +149,9 @@ import { appendFileSync, readFileSync, writeFileSync, existsSync, unlinkSync } f
 import { basename } from "node:path";
 const args = process.argv.slice(2);
 const hosted = ${JSON.stringify(hosted)};
-if (args[0] === "api" && args.includes("repos/npr-test/example/releases/generate-notes")) {
+if (args[0] === "attestation") {
+  appendFileSync(${JSON.stringify(attestationRequests)}, JSON.stringify(args) + "\\n");
+} else if (args[0] === "api" && args.includes("repos/npr-test/example/releases/generate-notes")) {
   appendFileSync(${JSON.stringify(notesRequests)}, JSON.stringify(args) + "\\n");
   process.stdout.write("HTTP/2.0 200 OK\\n\\n" + readFileSync(${JSON.stringify(generated)}, "utf8"));
 } else if (args[0] === "api") {
@@ -130,7 +167,7 @@ if (args[0] === "api" && args.includes("repos/npr-test/example/releases/generate
   writeFileSync(hosted, JSON.stringify({
     tag_name: args[2], name: args[args.indexOf("--title") + 1],
     body: readFileSync(args[args.indexOf("--notes-file") + 1], "utf8"),
-    draft: false, prerelease: false, latest: args.find((arg) => arg.startsWith("--latest")) ?? null,
+    draft: false, prerelease: args.includes("--prerelease"), latest: args.find((arg) => arg.startsWith("--latest")) ?? null,
     assets: [{ name: basename(args[3]), id: 42 }],
   }));
   writeFileSync(hosted + ".tgz", readFileSync(args[3]));
@@ -142,20 +179,24 @@ if (args[0] === "api" && args.includes("repos/npr-test/example/releases/generate
       PATH: bin + delimiter + process.env.PATH,
       ...(selfRelease ? { npm_config_cache: join(fixture.directory, "npm-cache") } : {}),
       npm_config_script_shell: shell,
-      NPR_CONFIG: "npr.config.js", NPR_VERSION: semantic ? "" : releasedVersion, NPR_TIMEZONE: "America/New_York",
+      NPR_CONFIG: "npr.config.js", NPR_VERSION: semantic ? "" : channel ? "next" : "0.2.0", NPR_TIMEZONE: "America/New_York",
       NPR_ARTIFACTS: artifacts, RUNNER_TEMP: fixture.directory, NPR_DEFAULT_BRANCH: "master",
-      GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: `refs/heads/${branch}`,
-      GITHUB_STEP_SUMMARY: join(fixture.directory, "summary.md"), GH_TOKEN: "isolated-test-only",
+      GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: channel ? "workflow_run" : "workflow_dispatch", GITHUB_REF: `refs/heads/${branch}`,
+      GITHUB_STEP_SUMMARY: join(fixture.directory, "summary.md"), GH_TOKEN: "isolated-test-only", GITHUB_REPOSITORY: "npr-test/example",
     };
     if (selfRelease) {
       await assert.rejects(readFile(join(fixture.cwd, "dist/index.js")), { code: "ENOENT" });
       const build = steps.find((step) => step.name === "Build Release Tooling");
-      assert.equal(build.if, "${{ inputs.build }}");
+      assert.equal(build.if, "${{ inputs.build-command != '' }}");
+      assert.deepEqual(build.env, { NPR_BUILD_COMMAND: "${{ inputs.build-command }}" });
       const setup = [steps.find((step) => step.name === "Install Project Dependencies")];
-      if (definition.jobs.release.with.build) setup.push(build);
+      const buildCommand = definition.jobs.release.with["build-command"];
+      assert.equal(buildCommand, "npm run build");
+      setup.push(build);
       for (const step of setup) {
+        // The build command reaches the shell through the environment, never by expanding the input into the script.
         await command("bash", ["-euo", "pipefail", "-c", step.run], {
-          cwd: fixture.cwd, env,
+          cwd: fixture.cwd, env: step === build ? { ...env, NPR_BUILD_COMMAND: buildCommand } : env,
         });
       }
     }
@@ -170,12 +211,21 @@ if (args[0] === "api" && args.includes("repos/npr-test/example/releases/generate
       await fixture.git("switch", "-c", branch);
       await fixture.git("push", "-u", "origin", branch);
     }
+    // The reusable workflow checks out the commit a workflow run tested for a channel release, detached.
+    const changelog = await readFile(join(fixture.cwd, "CHANGELOG.md"), "utf8").catch(() => null);
+    if (channel) await fixture.git("switch", "--quiet", "--detach");
     await command("bash", ["-euo", "pipefail", "-c", steps[preparation].run], { cwd: fixture.cwd, env });
     await assert.rejects(readFile(publication), { code: "ENOENT" });
     const durable = join(fixture.directory, "uploaded-artifacts");
     await cp(artifacts, durable, { recursive: true });
     const prepared = JSON.parse(await readFile(join(durable, "release.json"), "utf8"));
     const bytes = await readFile(join(durable, prepared.artifacts[0].filename));
+    // The attest step signs exactly the files the release publishes or attaches, as sha256sum lines.
+    assert.equal(await readFile(join(durable, "attestation-subjects.txt"), "utf8"),
+      `${createHash("sha256").update(bytes).digest("hex")}  ${prepared.artifacts[0].filename}\n`);
+    // As the attest step would output them, for the publication step's environment; maintenance releases don't attest.
+    const attested = branch === "master";
+    if (attested) Object.assign(env, { NPR_ATTESTATIONS: "build-provenance", NPR_ATTESTATION_ID: "77", NPR_ATTESTATION_URL: "https://github.com/npr-test/example/attestations/77" });
     await assert.rejects(readFile(join(durable, "checkpoint.json")), { code: "ENOENT" });
     for (const line of (await readFile(env.GITHUB_ENV, "utf8")).trim().split("\n")) {
       const equals = line.indexOf("=");
@@ -212,7 +262,21 @@ if (args[0] === "api" && args.includes("repos/npr-test/example/releases/generate
     }
     const packageName = selfRelease ? "npm-package-release" : "@npr-test/example";
     assert.ok(output.includes(`[npr] verified: ${packageName}@${releasedVersion}`));
+    // The simulation has no GitHub API to download the upload from; test/preservation.test.js covers that.
+    assert.ok(output.includes("[npr] prepublication upload not verified: NPR_ARTIFACT_ID is not set"));
     assert.equal(JSON.parse(await readFile(hosted, "utf8")).tag_name, `v${releasedVersion}`);
+    if (channel) {
+      // Publication reused the build preparation tagged: GitHub-only, a prerelease, and nothing pushed to a branch.
+      await assert.rejects(readFile(publication), { code: "ENOENT" });
+      assert.equal(JSON.parse(await readFile(hosted, "utf8")).prerelease, true);
+      assert.equal(JSON.parse(await readFile(hosted, "utf8")).latest, "--latest=false");
+      assert.equal(await remoteHead("master"), master);
+      assert.equal((await fixture.git("rev-parse", `v${releasedVersion}^`)).trim(), master);
+      assert.equal(JSON.parse(await readFile(join(fixture.cwd, "package.json"), "utf8")).version, releasedVersion);
+      assert.equal(await readFile(join(fixture.cwd, "CHANGELOG.md"), "utf8"), changelog);
+      assert.equal(JSON.parse(await readFile(join(artifacts, "release.json"), "utf8")).channel, "next");
+      continue;
+    }
     // Only a maintenance branch keeps the latest dist-tag and GitHub Release where they are.
     assert.equal(JSON.parse(await readFile(publication, "utf8")).tag, branch === "master" ? "--tag=latest" : `--tag=release-${branch}`);
     assert.equal(JSON.parse(await readFile(hosted, "utf8")).latest, branch === "master" ? null : "--latest=false");
@@ -224,8 +288,28 @@ if (args[0] === "api" && args.includes("repos/npr-test/example/releases/generate
       `${executable} verify --artifacts "$NPR_ARTIFACTS"`,
     ], { cwd: fixture.cwd, env });
     assert.equal(await readFile(publication, "utf8"), before);
-    assert.equal(JSON.parse(await readFile(join(artifacts, "release.json"), "utf8")).verification, "verified");
+    const verified = JSON.parse(await readFile(join(artifacts, "release.json"), "utf8"));
+    assert.equal(verified.verification, "verified");
     assert.deepEqual(await readFile(join(artifacts, prepared.artifacts[0].filename)), bytes);
     assert.deepEqual(await readFile(join(durable, prepared.artifacts[0].filename)), bytes);
+    const summary = await readFile(env.GITHUB_STEP_SUMMARY, "utf8");
+    if (!attested) {
+      assert.equal(verified.attestation, undefined);
+      assert.doesNotMatch(summary, /Attested/u);
+      continue;
+    }
+    assert.deepEqual(verified.attestation, {
+      kind: "build-provenance", id: "77", url: env.NPR_ATTESTATION_URL, repository: "npr-test/example",
+      subjects: [{ name: prepared.artifacts[0].filename, sha256: createHash("sha256").update(bytes).digest("hex") }],
+    });
+    assert.ok(output.includes(`[npr] attested 1 file (build-provenance): ${env.NPR_ATTESTATION_URL}`));
+    assert.match(summary, /Attested 1 file \(build-provenance\) before publication: https:\/\/github\.com\/npr-test\/example\/attestations\/77\./u);
+    // Without --repo, verification uses the repository the attestation recorded.
+    await command("bash", ["-euo", "pipefail", "-c",
+      `${executable} verify --artifacts "$NPR_ARTIFACTS" --attestations build-provenance`,
+    ], { cwd: fixture.cwd, env });
+    assert.deepEqual((await readFile(attestationRequests, "utf8")).trim().split("\n").map((line) => JSON.parse(line)), [
+      ["attestation", "verify", join(artifacts, prepared.artifacts[0].filename), "--repo", "npr-test/example"],
+    ]);
   }
 }

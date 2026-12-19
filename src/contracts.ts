@@ -2,6 +2,10 @@ import type { ExecutionContext, ExecutionProvider } from "./execution.js";
 import type { WorkflowObserver } from "./workflow.js";
 import type { SemanticPlan } from "./semantic.js";
 import type { LifecycleHooks, LifecycleHookFailure } from "./lifecycle.js";
+import type { ReleaseAssetFile, ReleaseAssets } from "./assets.js";
+import type { Download } from "./download.js";
+import type { AttestationKind, ReleaseAttestation } from "./attestation.js";
+import type { Channel } from "./channel.js";
 
 export type Environment = Readonly<Record<string, string | undefined>>;
 
@@ -50,6 +54,8 @@ export interface ReleaseState extends ReleaseIdentity {
   readonly initialCommit: string;
   readonly verificationOptions: VerificationOptions;
   readonly registry?: false;
+  /** The pre-release channel of a channel release, which is tagged but never committed to a branch. */
+  readonly channel?: string;
   readonly phase: string;
   readonly activeStep?: string;
   readonly preparedTree?: string;
@@ -58,8 +64,12 @@ export interface ReleaseState extends ReleaseIdentity {
   readonly artifacts?: readonly Artifact[];
   /** The single archive retained by releases before projects, read as `artifacts: [artifact]`. */
   readonly artifact?: Artifact;
+  /** Release assets retained in `assets/` of the artifacts directory, ending with their inventory. */
+  readonly assets?: readonly ReleaseAssetFile[];
   readonly nextCommit?: string;
   readonly floatingTags?: readonly string[];
+  /** The build provenance attestation of the released files, created before publication when the workflow attests. */
+  readonly attestation?: ReleaseAttestation;
   readonly verification?: Verification | "failed";
   readonly error?: string;
   readonly failedStep?: string;
@@ -91,11 +101,27 @@ export interface ReleaseConfig extends Partial<ReleaseServices> {
   readonly branches?: readonly string[];
   /** The npm dist-tag for a release from a listed branch other than the default; `release-BRANCH` when omitted. */
   readonly distTag?: string;
+  /** The npm dist-tag for a prerelease version such as `1.2.0-rc.1`, on any branch; `next` when omitted, never `latest`. */
+  readonly prereleaseDistTag?: string;
+  /**
+   * Pre-release channels by name, such as `{ next: new Channel() }`. The version `next` then releases a build such as
+   * `1.2.0-next.14` before `1.2.0`, tagged but never committed to a branch.
+   */
+  readonly channels?: Readonly<Record<string, Channel>>;
   readonly remote?: string;
   readonly timezone?: string;
   readonly versionReferences?: Readonly<Record<string, readonly RegExp[]>>;
   readonly releaseReferences?: Readonly<Record<string, readonly RegExp[]>>;
   readonly floatingTags?: readonly FloatingTag[];
+  /** Project-built files attached to the GitHub Release next to the project archives. */
+  readonly assets?: ReleaseAssets;
+  /** Files downloaded after the release commit, before the package command and the project archives. */
+  readonly download?: readonly Download[];
+  /**
+   * Globs of npm package files that the build writes instead of Git, such as `dist/**`. Every other packed file must
+   * match Git at the release commit byte for byte; files under `download` directories are always allowed.
+   */
+  readonly generated?: readonly string[];
   readonly prepare?: (context: HookContext) => Promise<void>;
   readonly next?: (context: HookContext) => Promise<void>;
 }
@@ -107,6 +133,7 @@ export interface ReleaseOptions {
   readonly provider?: ExecutionProvider;
   readonly observer?: WorkflowObserver;
   readonly cwd?: string;
+  /** A release version such as `1.2.0` or `1.2.0-rc.1`, or the name of a declared channel such as `next`. */
   readonly version?: string;
   readonly artifacts?: string;
   readonly run?: Command;
@@ -129,9 +156,27 @@ export interface ReleaseRepository {
   commitRelease(version: string, tree: string): Promise<string>;
   commitNext(version: string, tree: string): Promise<string>;
   nextIteration(releaseCommit: string, nextVersion: string): Promise<{ readonly commit: string; readonly tree: string } | null>;
-  tag(version: string, commit?: string): Promise<void>;
+  /** Tag the release; with generated `notes`, an annotated tag whose message carries them, so reruns reuse them. */
+  tag(version: string, commit?: string, notes?: string): Promise<void>;
+  /**
+   * The notes in an existing release tag's message: `undefined` when there is no tag, `null` when the tag carries none.
+   * Optional; without it, a new invocation generates notes again.
+   */
+  releaseNotes?(version: string): Promise<string | null | undefined>;
   bundle(path: string, version: string): Promise<void>;
   push(commit: string, version?: string, tagCommit?: string): Promise<void>;
+  /**
+   * The version of a channel release of the initial commit: an existing `BASE-CHANNEL.N` tag built from it, so reruns
+   * reuse it, or one more than the highest such build number. Required for pre-release channels.
+   */
+  channelVersion?(base: string, channel: string): Promise<string>;
+  /**
+   * The versions of the channel's builds on the remote: `BASE-CHANNEL.N` tags whose commit the remote branch doesn't
+   * contain, so manual prereleases on the branch never count. Required for a channel with `keep`.
+   */
+  channelBuilds?(channel: string): Promise<readonly string[]>;
+  /** Pushes only the release tag of a channel release, failing when the tag appeared on the remote meanwhile. */
+  pushTag?(version: string, commit: string): Promise<void>;
   verifyTag(version: string, commit: string): Promise<void>;
   floatingTags?(version: string, commit: string, kinds: readonly FloatingTag[]): Promise<readonly string[]>;
   verifyFloatingTags?(version: string, tags: readonly string[]): Promise<void>;
@@ -183,6 +228,11 @@ export interface DevelopmentPolicy {
 }
 export interface ReleaseHost {
   create(release: ReleaseIdentity, artifact: { readonly archive: string; readonly notes: string }): Promise<void>;
+  /**
+   * Deletes the hosted releases of channel `builds` beyond the newest `keep`, never the `current` version, and returns
+   * their tags. Needed only for a channel with `keep`.
+   */
+  prune?(options: { readonly builds: readonly string[]; readonly keep: number; readonly current: string }): Promise<readonly string[]>;
 }
 export interface ReleaseValidator {
   validate(context: HookContext): Promise<void>;
@@ -216,4 +266,8 @@ export interface ReleaseServices {
 }
 export interface VerifyOptions extends ReleaseOptions {
   readonly services?: Partial<ReleaseServices>;
+  /** Attestation kinds to check for every released file, such as `["build-provenance"]` with `gh attestation verify`. */
+  readonly attestations?: readonly AttestationKind[];
+  /** The `OWNER/REPO` whose attestations to accept; the repository the attestation recorded when omitted. */
+  readonly repository?: string;
 }

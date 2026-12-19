@@ -3,6 +3,18 @@ name: Release npm Package
 on:
   workflow_call:
     inputs:
+      runs-on:
+        description: Runner label for the release job; npm Trusted Publishing needs a GitHub-hosted runner.
+        type: string
+        default: ubuntu-latest
+      container:
+        description: Optional container image for the release job, such as an image pinned by digest.
+        type: string
+        default: ''
+      system-setup-command:
+        description: Optional trusted system setup command as JSON argv, run before checkout without credentials.
+        type: string
+        default: ''
       node-version:
         description: Node.js version used for release tooling and project validation.
         type: string
@@ -11,47 +23,94 @@ on:
         description: Compatible npm CLI version with Trusted Publishing support.
         type: string
         default: '12'
-      build:
-        description: Build the checkout with npm run build before invoking the CLI.
-        type: boolean
-        default: false
+      build-command:
+        description: Optional shell command that builds the checkout before invoking the CLI, such as npm run build.
+        type: string
+        default: ''
       config:
         description: Trusted ESM configuration module in the calling repository.
         type: string
         default: npr.config.js
       version:
-        description: Optional numeric release version overriding package.json.
+        description: Optional release version overriding package.json, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a declared channel such as next.
         type: string
       timezone:
         description: Named timezone for release dates and Git timestamps.
         type: string
         default: UTC
+      dry-run:
+        description: Only check release prerequisites; edit, push, and publish nothing.
+        type: boolean
+        default: false
+      attestations:
+        description: Attestation kinds to create before publication, space- or comma-separated; build-provenance needs attestations write.
+        type: string
+        default: ''
 
-permissions:
-  contents: write
-  id-token: write
+# The job uses the caller's permissions: actions read, contents write, id-token write, and attestations write for build-provenance.
+# A reusable workflow that declared attestations write would fail every caller that doesn't grant it.
 
+# Channel builds after CI only push their own tags, so they queue separately and never cancel a pending release.
 concurrency:
-  group: npm-package-release-${{ github.repository }}
+  group: npm-package-release-${{ github.repository }}${{ github.event_name != 'workflow_dispatch' && inputs.version != '' && format('-{0}', inputs.version) || '' }}
   cancel-in-progress: false
 
 jobs:
   release:
     name: Release npm Package
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' }}
-    runs-on: ubuntu-latest
+    # A channel build, whose version names a declared channel, may also follow a push to the default branch, or a successful
+    # workflow run for one. github.ref is the default branch for every workflow_run, so the branch and repository are checked here,
+    # before any step runs code from the checkout.
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') || (inputs.version != '' &&
+      ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      github.event.workflow_run.head_repository.full_name == github.repository))) }}
+    runs-on: ${{ inputs.runs-on }}
+    container: ${{ inputs.container }}
     environment: release
     env:
       NPR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       NPR_CONFIG: ${{ inputs.config }}
       NPR_VERSION: ${{ inputs.version }}
       NPR_TIMEZONE: ${{ inputs.timezone }}
+      NPR_ATTESTATIONS: ${{ inputs.attestations }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Keep Container Search Path
+        if: ${{ inputs.container != '' }}
+        shell: sh
+        # GitHub replaces PATH in a container once a step adds to it, starting from the image's
+        # PATH. An image without one would then lose its system directories.
+        run: echo "$PATH" >> "$GITHUB_PATH"
+      - name: Set Up System
+        if: ${{ inputs.system-setup-command != '' }}
+        uses: actions/github-script@v9.0.0
+        env:
+          NPR_SYSTEM_SETUP_COMMAND: ${{ inputs.system-setup-command }}
+        with:
+          script: |
+            let argv;
+            try {
+              argv = JSON.parse(process.env.NPR_SYSTEM_SETUP_COMMAND);
+            } catch {}
+            if (!Array.isArray(argv) || argv.length === 0 || argv[0] === '' || !argv.every((arg) => typeof arg === 'string')) {
+              throw new Error('system-setup-command must be JSON argv.');
+            }
+            // The command gets no action inputs, such as the repository token, no GH_TOKEN,
+            // and no ACTIONS_* runner credentials for the cache, artifacts, or OIDC.
+            const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+              !name.startsWith('INPUT_') && !name.startsWith('ACTIONS_') && name !== 'GH_TOKEN'));
+            const result = require('child_process').spawnSync(argv[0], argv.slice(1), { env, stdio: 'inherit' });
+            if (result.error) throw result.error;
+            if (result.status !== 0) throw new Error(`system-setup-command exited with ${result.status ?? result.signal}.`);
       - name: Check Out Release Branch
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.ref }}
+          # A channel release builds the commit a workflow run tested, or the pushed commit.
+          ref: >-
+            ${{ github.event.workflow_run.head_sha || (github.event_name == 'push' && github.sha) || github.ref }}
           fetch-depth: 0
       - name: Set Up Node
         uses: actions/setup-node@v7.2.0
@@ -65,15 +124,22 @@ jobs:
       - name: Install Project Dependencies
         run: npm ci
       - name: Build Release Tooling
-        if: ${{ inputs.build }}
-        run: npm run build
+        if: ${{ inputs.build-command != '' }}
+        env:
+          NPR_BUILD_COMMAND: ${{ inputs.build-command }}
+        run: eval "$NPR_BUILD_COMMAND"
       - name: Configure Git Identity
         run: |
           git config --local user.name 'github-actions[bot]'
           git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+      - name: Check Release Prerequisites
+        run: npm exec --offline -- npr preflight --config "$NPR_CONFIG" --version "$NPR_VERSION"
       - name: Prepare Release
+        if: ${{ !inputs.dry-run }}
         run: npm exec --offline -- npr prepare --config "$NPR_CONFIG" --version "$NPR_VERSION" --artifacts "$RUNNER_TEMP/npr-release"
       - name: Preserve Prepared Release Artifacts
+        id: preserve
+        if: ${{ !inputs.dry-run }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: npm-release-prepared-${{ github.run_id }}-${{ github.run_attempt }}
@@ -81,10 +147,21 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
+      - name: Attest Release Files
+        id: attest
+        if: ${{ contains(inputs.attestations, 'build-provenance') && !inputs.dry-run }}
+        uses: actions/attest@v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/npr-release/attestation-subjects.txt
       - name: Publish Release
+        if: ${{ !inputs.dry-run }}
+        env:
+          NPR_ARTIFACT_ID: ${{ steps.preserve.outputs.artifact-id }}
+          NPR_ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
+          NPR_ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
         run: npm exec --offline -- npr release --config "$NPR_CONFIG" --version "$NPR_VERSION" --artifacts "$RUNNER_TEMP/npr-release"
       - name: Preserve Release Artifacts
-        if: ${{ always() }}
+        if: ${{ always() && !inputs.dry-run }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: npm-release-${{ github.run_id }}-${{ github.run_attempt }}

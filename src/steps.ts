@@ -1,15 +1,21 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import console from "node:console";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
 import { gt, valid } from "semver";
-import { command, numericVersion } from "./command.js";
+import { command, isPrerelease, releaseVersion } from "./command.js";
 import { meaningfulNotes } from "./changelog.js";
+import { ChannelNotes, channelBase, channelOptions, selectedChannel } from "./channel.js";
 import { GitHubAction } from "./action.js";
 import { Git } from "./git.js";
 import { NpmPackage, branchDistTag, distTag } from "./package.js";
 import { ZipArchive } from "./zip.js";
+import { ASSET_DIRECTORY, ReleaseAssets, buildAssets, retainedAssets } from "./assets.js";
+import { verifyPreservation } from "./preservation.js";
+import { ATTESTATION_SUBJECTS, fileCount, releaseAttestation, writeAttestationSubjects } from "./attestation.js";
+import { auditPackage, generatedPatterns } from "./audit.js";
+import { Download, downloadFiles, releaseDownloader } from "./download.js";
 import { Release } from "./release-description.js";
 import { lifecycleFor } from "./lifecycle.js";
 import { updateReferences, versionReferences } from "./references.js";
@@ -154,6 +160,16 @@ function validateConfig(config: ReleaseConfig): void {
   floatingTagOptions(config);
   developmentOptions(config);
   branchOptions(config);
+  prereleaseOptions(config);
+  channelOptions(config);
+  generatedOptions(config);
+}
+
+/** The validated `prereleaseDistTag`: a plain dist-tag other than `latest`. */
+export function prereleaseOptions(config: ReleaseConfig): Pick<ReleaseConfig, "prereleaseDistTag"> {
+  if (!config || typeof config !== "object" || config.prereleaseDistTag === undefined) return {};
+  if (distTag(config.prereleaseDistTag) === "latest") throw new Error("prereleaseDistTag must not be latest.");
+  return { prereleaseDistTag: config.prereleaseDistTag };
 }
 
 export function developmentOptions(config: ReleaseConfig,
@@ -213,8 +229,28 @@ function updateVersionReferences(runtime: ReleaseRuntime, phase: string, version
   const { versionReferences: references, releaseReferences } = runtime.config;
   return updateReferences([
     { references, version, option: "versionReferences" },
-    { references: releaseReferences, version: runtime.identity.version, option: "releaseReferences" },
+    // Release references, such as install snippets, keep pointing at the last stable release during prereleases.
+    ...(isPrerelease(runtime.identity.version) ? [] : [
+      { references: releaseReferences, version: runtime.identity.version, option: "releaseReferences" },
+    ]),
   ], runtime.cwd, runtime.hook(phase, execution).run);
+}
+
+/** The validated `download` list as a frozen copy. */
+export function downloadOptions(config: ReleaseConfig): Pick<ReleaseConfig, "download"> {
+  if (!config || typeof config !== "object") return {};
+  const { download } = config;
+  if (download === undefined) return {};
+  if (!Array.isArray(download) || download.some((entry) => !(entry instanceof Download))) {
+    throw new Error("download must be a list of Download instances.");
+  }
+  return { download: Object.freeze([...download]) };
+}
+
+/** The validated `generated` globs as a frozen copy. */
+export function generatedOptions(config: ReleaseConfig): Pick<ReleaseConfig, "generated"> {
+  const generated = config && typeof config === "object" ? generatedPatterns(config.generated) : undefined;
+  return generated ? { generated } : {};
 }
 
 /** The projects a configuration releases, in build order; empty for the default npm package. */
@@ -241,6 +277,14 @@ export function validateDestinations(config: ReleaseConfig): void {
   if (projects.length && projects.every(zip) && config.publisher !== null) {
     throw new Error("No project builds an npm package to publish; set publisher: null.");
   }
+  const { download } = downloadOptions(config);
+  if (config.assets !== undefined) {
+    if (!(config.assets instanceof ReleaseAssets)) throw new Error("assets must be a ReleaseAssets instance.");
+    if (config.host === null) throw new Error("Release assets need a release host to attach them to; omit host: null.");
+    if (!config.assets.packageCommand && !download?.length) {
+      throw new Error("ReleaseAssets needs a packageCommand unless download lists files to attach.");
+    }
+  }
   if (config.publisher === null) {
     if (config.host === null) {
       throw new Error("A release without a registry (publisher: null) requires a release host, such as GitHubReleaseHost.");
@@ -253,12 +297,12 @@ export function validateDestinations(config: ReleaseConfig): void {
   }
 }
 
-function bindProjects(config: ReleaseConfig, context: ProjectContext, npm: PackageProject): readonly PackageProject[] {
+export function bindProjects(config: ReleaseConfig, context: ProjectContext, npm: PackageProject): readonly PackageProject[] {
   const projects = configuredProjects(config);
   return projects.length ? projects.map((project) => project.bind ? project.bind(Object.freeze(context)) : project) : [npm];
 }
 
-async function sharedManifest(projects: readonly PackageProject[]): Promise<PackageManifest> {
+export async function sharedManifest(projects: readonly PackageProject[]): Promise<PackageManifest> {
   const [manifest, ...others] = await Promise.all(projects.map((project) => project.read()));
   if (others.some(({ name, version }) => name !== manifest.name || version !== manifest.version)) {
     throw new Error("Projects must share the package name and version.");
@@ -285,7 +329,8 @@ async function savedInvocation(path: string | undefined): Promise<Readonly<Recor
  * preparation, or generated once and saved there before any edits. Saved state never regenerates missing notes.
  */
 async function generatedNotes(changelog: Changelog | null, saved: Readonly<Record<string, unknown>> | null,
-  state: string | undefined, source: Parameters<NonNullable<Changelog["generate"]>>[0]): Promise<string | undefined> {
+  state: string | undefined, source: Parameters<NonNullable<Changelog["generate"]>>[0],
+  repository: ReleaseRepository): Promise<string | undefined> {
   if (!changelog?.generate) {
     if (saved && Object.hasOwn(saved, "notes")) throw new Error("Saved release notes require a changelog that generates notes.");
     return undefined;
@@ -294,7 +339,10 @@ async function generatedNotes(changelog: Changelog | null, saved: Readonly<Recor
     if (typeof saved.notes !== "string") throw new Error("Saved invocation state is missing generated release notes.");
     return saved.notes;
   }
-  const notes = await changelog.generate(Object.freeze({ ...source }));
+  // A release tag pushed by an earlier invocation carries the notes it generated.
+  const tagged = await repository.releaseNotes?.(source.version);
+  if (tagged === null) throw new Error(`Release tag v${source.version} has no generated release notes; inspect it before retrying.`);
+  const notes = tagged ?? await changelog.generate(Object.freeze({ ...source }));
   if (typeof notes !== "string" || !meaningfulNotes(notes)) throw new Error("Generated release notes must not be empty.");
   if (state) await writeFile(state, JSON.stringify({ notes }), { mode: 0o600 });
   return notes;
@@ -326,16 +374,20 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     return date;
   }
 
-  private async repository(cwd: string, execute: Command, provider: ExecutionProvider, env: Environment): Promise<ReleaseRepository> {
+  private async repository(cwd: string, execute: Command, provider: ExecutionProvider, env: Environment,
+    channel: string | undefined): Promise<ReleaseRepository> {
     if (await realpath(cwd) !== await realpath((await execute("git", ["rev-parse", "--show-toplevel"])).trim())) {
       throw new Error("Run releases from the repository root.");
     }
     const repository = this.config.repository ||
       new Git(execute, {
-        branch: this.config.branch || provider.defaultBranch, branches: this.config.branches, remote: this.config.remote,
+        branch: this.config.branch || provider.defaultBranch, branches: this.config.branches, remote: this.config.remote, channel,
       });
+    if (channel !== undefined && (typeof repository.channelVersion !== "function" || typeof repository.pushTag !== "function")) {
+      throw new Error("Prerelease channels require a repository that implements channelVersion and pushTag.");
+    }
     await repository.initialize(env.NPR_SOURCE_COMMIT);
-    provider.validateReleaseBranch(repository.branch);
+    provider.validateReleaseBranch(repository.branch, { channel });
     return repository;
   }
 
@@ -343,7 +395,7 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     source: string, manifestVersion: string, date: string) {
     const epoch = env.SOURCE_DATE_EPOCH || (await execute("git", ["show", "-s", "--format=%ct", source])).trim();
     if (!/^\d+$/u.test(epoch)) throw new Error("Invalid source timestamp.");
-    const previousVersion = numericVersion(env.NPR_MANIFEST_VERSION || manifestVersion);
+    const previousVersion = releaseVersion(env.NPR_MANIFEST_VERSION || manifestVersion);
     const inputs = {
       NPR_SOURCE_COMMIT: source, NPR_MANIFEST_VERSION: previousVersion,
       NPR_RELEASE_DATE: date, SOURCE_DATE_EPOCH: epoch,
@@ -363,15 +415,21 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     const date = this.date(timezone, env);
     const verification = verificationOptions(config.verifier?.options);
     let execute = scopedCommand(cwd, run, timezone, "release", env);
-    const repository = await this.repository(cwd, execute, provider, env);
+    // A version that names a declared channel, such as next, releases a build of that channel.
+    const selection = selectedChannel(config, options.version);
+    const channel = selection?.name;
+    const publish = !selection || selection.channel.destinations.includes("npm");
+    const hosted = !selection || selection.channel.destinations.includes("github");
+    const repository = await this.repository(cwd, execute, provider, env, channel);
     const manifest = await sharedManifest(bindProjects(config, { cwd, run: execute, env }, new NpmPackage(cwd, execute)));
     const versions = config.versions || new NumericPatchVersions();
-    const selected = versions.select(manifest.version, options.version);
+    const selected = versions.select(manifest.version, channel === undefined ? options.version : undefined);
     if (Object.hasOwn(selected, "nextVersion")) {
       throw new Error("VersionPolicy selects only the release version; choose the next version with development.");
     }
-    const { version } = selected;
-    const { development } = developmentOptions(config);
+    // A channel release numbers builds of the next stable version, such as 1.2.0-next.14, and prepares no next version.
+    const version = channel === undefined ? selected.version : await repository.channelVersion!(channelBase(selected.version), channel);
+    const development = channel === undefined ? developmentOptions(config).development : null;
     const nextVersion = development?.next(version);
     if (nextVersion !== undefined && (typeof nextVersion !== "string" || !valid(nextVersion) || !gt(nextVersion, version))) {
       throw new Error("The next development version must be a version after the release.");
@@ -381,14 +439,20 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     env = captured.env;
     const { previousVersion } = captured;
     execute = scopedCommand(cwd, run, timezone, "release", env);
-    const changelog = config.changelog === undefined ? new KeepAChangelog() : config.changelog;
-    const notes = await generatedNotes(changelog, saved,
-      env.NPR_STATE_FILE, { cwd, commit: repository.initialCommit, version, run: execute });
+    const configured: Changelog | null = config.changelog === undefined ? new KeepAChangelog() : config.changelog;
+    // A channel release never changes the changelog: its notes are generated, by the changelog if it can.
+    const changelog = channel === undefined ? configured : new ChannelNotes();
+    const notes = await generatedNotes(channel !== undefined && configured?.generate ? configured : changelog, saved,
+      env.NPR_STATE_FILE, { cwd, commit: repository.initialCommit, version, run: execute }, repository);
     // A listed branch other than the default is a maintenance branch: its releases keep `latest` where it is.
     const maintenance = repository.defaultBranch !== undefined && repository.branch !== repository.defaultBranch;
-    const npm = new NpmPackage(cwd, execute, maintenance ? { tag: config.distTag ?? branchDistTag(repository.branch) } : {});
-    const publisher = config.publisher === undefined ? npm : config.publisher;
-    const host = releaseHost(config, execute, manifest, maintenance);
+    // A prerelease goes to its own dist-tag from any branch, so it moves neither `latest` nor a maintenance tag.
+    // A channel release publishes only when configured, with the channel as its dist-tag.
+    const tag = channel ?? (isPrerelease(version) ? config.prereleaseDistTag ?? "next"
+      : maintenance ? config.distTag ?? branchDistTag(repository.branch) : undefined);
+    const npm = new NpmPackage(cwd, execute, tag === undefined ? {} : { tag });
+    const publisher = !publish ? null : config.publisher === undefined ? npm : config.publisher;
+    const host = hosted ? releaseHost(config, execute, manifest, maintenance) : null;
     const published = await publisher?.view(manifest.name, version);
     if (published && (!published.dist?.integrity || !published.dist.shasum)) {
       throw new Error("Published archive integrity is unavailable.");
@@ -397,7 +461,8 @@ export class InitializeRelease implements Step<ReleaseOptions, InitializedReleas
     const state = snapshot({
       name: manifest.name, version, previousVersion, ...(nextVersion === undefined ? {} : { nextVersion }),
       date, timezone, branch: repository.branch, remote: repository.remote, initialCommit: repository.initialCommit,
-      verificationOptions: verification, ...(publisher ? {} : { registry: false as const }), phase: "started",
+      verificationOptions: verification, ...(publisher ? {} : { registry: false as const }),
+      ...(channel === undefined ? {} : { channel }), phase: "started",
     });
     await store.initialize(state);
     const services = releaseServices(config, {
@@ -478,6 +543,7 @@ async function intact(services: ReleaseServices, state: ReleaseState): Promise<v
   for (const [index, artifact] of artifacts.entries()) {
     await projects[index].intact(services.store.directory, { ...state, artifact });
   }
+  await retainedAssets(services.store.directory, state);
 }
 
 /** Extract the files of a build commit, so that the projects after the one that built it pack what the tag holds. */
@@ -497,6 +563,50 @@ function fromBuildCommit(project: PackageProject, context: ProjectContext): Pack
   return project.bind(context);
 }
 
+/** Download the configured files on the release commit, before the release assets and the project archives. */
+export class DownloadFiles implements Step<CommittedRelease, CommittedRelease> {
+  readonly id = "download";
+  async run(input: CommittedRelease): Promise<CommittedRelease> {
+    const { runtime, state } = input;
+    const { download } = runtime.config;
+    if (!download?.length) return input;
+    const { repository, store } = runtime.services;
+    const run = scopedCommand(runtime.cwd, runtime.run, state.timezone, "release", runtime.env);
+    const downloader = releaseDownloader(runtime.config, { cwd: runtime.cwd, run, env: runtime.env });
+    await downloadFiles(download, {
+      cwd: runtime.cwd, run, directory: store.directory, commit: state.releaseCommit, downloader, log: runtime.log,
+    });
+    await repository.clean();
+    return input;
+  }
+}
+
+/** Build or reuse the configured release assets on the release commit, before the project archives. */
+export class BuildAssets implements Step<CommittedRelease, CommittedRelease> {
+  readonly id = "assets";
+  async run(input: CommittedRelease): Promise<CommittedRelease> {
+    const { runtime, state } = input;
+    const { assets } = runtime.config;
+    if (!assets) return input;
+    const { repository, store } = runtime.services;
+    const records = await buildAssets(assets, {
+      cwd: runtime.cwd, run: scopedCommand(runtime.cwd, runtime.run, state.timezone, "release", runtime.env),
+      directory: store.directory, name: state.name, version: state.version, commit: state.releaseCommit,
+      clean: () => repository.clean(), log: runtime.log,
+    });
+    const updated = snapshot({ ...state, assets: records });
+    await store.save(updated);
+    return Object.freeze({ ...input, state: updated });
+  }
+}
+
+/** The directory of a project with a `cwd` inside the repository, with `/` separators; empty at the repository root. */
+function packagePrefix(root: string, project: PackageProject): string {
+  const cwd = (project as { readonly cwd?: unknown }).cwd;
+  const path = typeof cwd === "string" ? relative(root, resolve(root, cwd)) : "";
+  return !path || path.startsWith("..") || isAbsolute(path) ? "" : path.split(sep).join("/");
+}
+
 export class BuildArtifact implements Step<CommittedRelease, BuiltRelease> {
   readonly id = "build";
   async run(input: CommittedRelease, execution?: ExecutionContext): Promise<BuiltRelease> {
@@ -510,6 +620,14 @@ export class BuildArtifact implements Step<CommittedRelease, BuiltRelease> {
       for (const configured of releaseProjects(runtime.services)) {
         const project = build ? fromBuildCommit(configured, build.context) : configured;
         const artifact = await project.pack(store.directory, release);
+        if (packageArchive(artifact)) {
+          // A package packed from a build commit is checked against that commit, which holds the build output.
+          await auditPackage(join(store.directory, artifact.filename), {
+            run: scopedCommand(runtime.cwd, runtime.run, state.timezone, "release", runtime.env),
+            commit: buildCommit(artifacts) ?? state.releaseCommit, prefix: build ? "" : packagePrefix(runtime.cwd, project),
+            generated: runtime.config.generated, downloads: runtime.config.download?.map(({ into }) => into),
+          });
+        }
         artifacts.push(artifact);
         updated = snapshot({ ...updated, artifacts: [...artifacts] });
         await store.save(updated);
@@ -522,12 +640,64 @@ export class BuildArtifact implements Step<CommittedRelease, BuiltRelease> {
     } finally {
       if (build) await rm(build.temporary, { recursive: true, force: true });
     }
+    const filenames = new Set(artifacts.map(({ filename }) => filename));
+    const collision = state.assets?.find(({ name }) => filenames.has(name));
+    if (collision) throw new Error(`Release asset ${collision.name} collides with a project archive.`);
     await repository.clean();
     await repository.current(state.initialCommit, state.version);
-    await repository.tag(state.version, buildCommit(artifacts));
+    await repository.tag(state.version, buildCommit(artifacts), runtime.generatedNotes);
     await repository.bundle(join(store.directory, "release.bundle"), state.version);
     await writeFile(join(store.directory, "release-notes.md"), notes + "\n");
+    await writeAttestationSubjects(store.directory, updated, runtime.env);
     return Object.freeze({ kind: "built", runtime, release, state: await runtime.report(updated, "built") });
+  }
+}
+
+/**
+ * On GitHub Actions with `NPR_ARTIFACT_ID`, which both Actions interfaces set from the prepublication upload, downloads
+ * that upload through the REST API and checks that it belongs to this run attempt and holds the retained archives,
+ * notes, and release assets byte for byte, before anything is published.
+ */
+export class VerifyPreservedRelease implements Step<BuiltRelease, BuiltRelease> {
+  readonly id = "preservation";
+
+  async run(input: BuiltRelease): Promise<BuiltRelease> {
+    const { runtime, state } = input;
+    if (runtime.provider.name !== "github") return input;
+    if (runtime.env.NPR_ARTIFACT_ID === undefined) {
+      runtime.log("[npr] prepublication upload not verified: NPR_ARTIFACT_ID is not set");
+      return input;
+    }
+    const required = [
+      // Git bundles need not be byte-identical when rebuilt, so the archives, notes, and assets identify the release.
+      ...releaseArtifacts(state).map(({ filename }) => filename), "release-notes.md", ATTESTATION_SUBJECTS,
+      ...(state.assets ?? []).map(({ name }) => `${ASSET_DIRECTORY}/${name}`),
+    ];
+    const run = scopedCommand(runtime.cwd, runtime.run, state.timezone, "release", runtime.env);
+    const downloader = releaseDownloader(runtime.config, { cwd: runtime.cwd, run, env: runtime.env });
+    runtime.log(`[npr] ${await verifyPreservation({ downloader, env: runtime.env, directory: runtime.services.store.directory, required })}`);
+    return input;
+  }
+}
+
+/**
+ * Records the build provenance attestation that the Actions interfaces create with `actions/attest` between the
+ * prepublication upload and publication, when `NPR_ATTESTATIONS` lists `build-provenance`: `NPR_ATTESTATION_ID` and
+ * `NPR_ATTESTATION_URL` carry its outputs. Preparation in the same job keeps the checksums file that was attested, and
+ * the retained files must still have its digests. Without an attestation ID it does nothing, unless `NPR_ATTESTATIONS`
+ * lists `build-provenance`.
+ */
+export class RecordAttestation implements Step<BuiltRelease, BuiltRelease> {
+  readonly id = "attestation";
+  async run(input: BuiltRelease): Promise<BuiltRelease> {
+    const { runtime, state } = input;
+    const { store } = runtime.services;
+    const attestation = await releaseAttestation(store.directory, state, runtime.env);
+    if (!attestation) return input;
+    const updated = snapshot({ ...state, attestation });
+    await store.save(updated);
+    runtime.log(`[npr] attested ${fileCount(attestation.subjects.length)} (${attestation.kind}): ${attestation.url ?? attestation.id}`);
+    return Object.freeze({ ...input, state: updated });
   }
 }
 
@@ -540,6 +710,10 @@ export class PublishArtifact implements Step<BuiltRelease, PublishedRelease> {
     if (!publisher) return Object.freeze({ ...input, kind: "published", state });
     const packages = releaseArtifacts(state).filter(packageArchive);
     if (!packages.length) throw new Error("No npm package to publish; set publisher: null.");
+    // A channel build claims its number by pushing the tag first, so a run that loses the race publishes nothing.
+    if (state.channel !== undefined) {
+      await runtime.services.repository.pushTag!(state.version, buildCommit(releaseArtifacts(state)) ?? state.releaseCommit);
+    }
     await runtime.report(state, "publishing");
     for (const artifact of packages) await publisher.publish(join(store.directory, artifact.filename));
     const published = await runtime.report(state, "published");
@@ -552,7 +726,11 @@ export class PushRelease implements Step<PublishedRelease, PushedRelease> {
   readonly id = "push";
   async run(input: PublishedRelease): Promise<PushedRelease> {
     const { runtime, state } = input;
-    await runtime.services.repository.push(state.releaseCommit, state.version, buildCommit(releaseArtifacts(state)));
+    const { repository } = runtime.services;
+    const tagCommit = buildCommit(releaseArtifacts(state));
+    // A channel release pushes only its tag; the release commit stays off every branch.
+    if (state.channel !== undefined) await repository.pushTag!(state.version, tagCommit ?? state.releaseCommit);
+    else await repository.push(state.releaseCommit, state.version, tagCommit);
     return Object.freeze({ ...input, kind: "pushed", state: await runtime.report(state, "pushed") });
   }
 }
@@ -562,10 +740,13 @@ export class CreateHostedRelease implements Step<PushedRelease, HostedRelease> {
   async run(input: PushedRelease): Promise<HostedRelease> {
     const { runtime, state } = input;
     const { store, host } = runtime.services;
-    for (const artifact of host ? releaseArtifacts(state) : []) {
-      await host!.create(input.release, {
-        archive: join(store.directory, artifact.filename), notes: join(store.directory, "release-notes.md"),
-      });
+    if (host) await retainedAssets(store.directory, state);
+    const files = [
+      ...releaseArtifacts(state).map(({ filename }) => join(store.directory, filename)),
+      ...(state.assets ?? []).map(({ name }) => join(store.directory, ASSET_DIRECTORY, name)),
+    ];
+    for (const archive of host ? files : []) {
+      await host!.create(input.release, { archive, notes: join(store.directory, "release-notes.md") });
     }
     return Object.freeze({ ...input, kind: "hosted", state: await runtime.report(state, "hosted") });
   }
@@ -577,6 +758,10 @@ export class MoveFloatingTags implements Step<HostedRelease, HostedRelease> {
     const { runtime, state } = input;
     const kinds = runtime.config.floatingTags;
     if (!kinds?.length) return input;
+    if (isPrerelease(state.version)) {
+      runtime.log(`[npr] floating tags not moved for prerelease v${state.version}`);
+      return input;
+    }
     const { repository } = runtime.services;
     if (!repository.floatingTags) throw new Error("Floating tags require a repository that implements floatingTags.");
     const floatingTags = await repository.floatingTags(state.version, buildCommit(releaseArtifacts(state)) ?? state.releaseCommit, kinds);
@@ -587,10 +772,32 @@ export class MoveFloatingTags implements Step<HostedRelease, HostedRelease> {
   }
 }
 
-export class PrepareNextVersion implements Step<HostedRelease | PushedRelease, NextRelease> {
+/** Deletes the GitHub Releases of the channel beyond its `keep`, after this build is hosted; other releases pass through. */
+export class PruneChannelBuilds implements Step<HostedRelease, HostedRelease> {
+  readonly id = "prune";
+  async run(input: HostedRelease): Promise<HostedRelease> {
+    const { runtime, state } = input;
+    const keep = state.channel === undefined ? undefined : runtime.config.channels?.[state.channel]?.keep;
+    if (keep === undefined) return input;
+    const { host, repository } = runtime.services;
+    if (typeof host?.prune !== "function") throw new Error("Channel keep requires a release host that implements prune.");
+    if (typeof repository.channelBuilds !== "function") throw new Error("Channel keep requires a repository that implements channelBuilds.");
+    const builds = await repository.channelBuilds(state.channel!);
+    const deleted = await host.prune({ builds, keep, current: state.version });
+    runtime.log(`[npr] kept the newest ${keep} ${state.channel} builds; deleted ${deleted.length ? deleted.join(", ") : "none"}`);
+    return input;
+  }
+}
+
+/** Prepares and pushes the next development version; a channel release has none and passes through unchanged. */
+export class PrepareNextVersion implements Step<HostedRelease | PushedRelease, NextRelease | HostedRelease | PushedRelease> {
   readonly id = "next";
-  async run(input: HostedRelease | PushedRelease, execution?: ExecutionContext): Promise<NextRelease> {
+  async run(input: HostedRelease | PushedRelease, execution?: ExecutionContext): Promise<NextRelease | HostedRelease | PushedRelease> {
     const { runtime, state, release } = input;
+    if (state.channel !== undefined) {
+      runtime.log(`[npr] no next development version for channel release v${state.version}`);
+      return input;
+    }
     const { project, repository, changelog, validator, store } = runtime.services;
     const { nextVersion } = state;
     if (nextVersion === undefined) throw new Error("No next development version; configure development.");
@@ -642,7 +849,7 @@ export async function verifyRetained(
 ): Promise<ReleaseState> {
   let state = await services.store.read();
   try {
-    numericVersion(state.version);
+    releaseVersion(state.version);
     if (typeof state.name !== "string" || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/u.test(state.name)) {
       throw new Error("Invalid retained package name.");
     }
@@ -675,9 +882,12 @@ export async function verifyRetained(
     await services.store.save(state);
     const message = verification === "verified" ? "verified" : "release could not be verified";
     log(`[npr] ${message}: ${state.name}@${state.version}`);
-    await provider.summary(registry
+    const { attestation } = state;
+    const attested = attestation
+      ? `\nAttested ${fileCount(attestation.subjects.length)} (${attestation.kind}) before publication: ${attestation.url ?? `attestation ${attestation.id}`}.\n` : "";
+    await provider.summary((registry
       ? `\n## npm Release Verification\n\n${state.name}@${state.version}: ${message}.\n`
-      : `\n## Release Verification\n\n${state.name}@${state.version}: ${message} without a package registry.\n`);
+      : `\n## Release Verification\n\n${state.name}@${state.version}: ${message} without a package registry.\n`) + attested);
     return state;
   } catch (error) {
     await services.store.save({ ...state, verification: "failed", error: error instanceof Error ? error.message : String(error) });

@@ -5,14 +5,26 @@ inputs:
     description: Trusted ESM configuration module in the caller repository.
     default: npr.config.js
   version:
-    description: Optional numeric release version overriding package.json.
+    description: Optional release version overriding package.json, such as 1.2.0 or the prerelease 1.2.0-rc.1, or a declared channel such as next.
     default: ''
   timezone:
     description: Named timezone for release dates and Git timestamps.
     default: UTC
+  attestations:
+    description: Attestation kinds to create before publication, space- or comma-separated; build-provenance needs attestations write and id-token write.
+    default: ''
 runs:
   using: composite
   steps:
+    - name: Check Release Prerequisites
+      shell: bash
+      env:
+        NPR_CONFIG: ${{ inputs.config }}
+        NPR_VERSION: ${{ inputs.version }}
+        NPR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        NPR_ATTESTATIONS: ${{ inputs.attestations }}
+        GH_TOKEN: ${{ github.token }}
+      run: npm exec --offline -- npr preflight --config "$NPR_CONFIG" --version "$NPR_VERSION"
     - name: Prepare Release
       shell: bash
       env:
@@ -24,6 +36,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: npm exec --offline -- npr prepare --config "$NPR_CONFIG" --version "$NPR_VERSION" --artifacts "$NPR_ARTIFACTS"
     - name: Preserve Prepared Release Artifacts
+      id: preserve
       uses: actions/upload-artifact@v7.0.2
       with:
         name: npm-release-prepared-${{ github.run_id }}-${{ github.run_attempt }}
@@ -31,6 +44,12 @@ runs:
         include-hidden-files: true
         if-no-files-found: error
         retention-days: 30
+    - name: Attest Release Files
+      id: attest
+      if: ${{ contains(inputs.attestations, 'build-provenance') }}
+      uses: actions/attest@v4.2.2
+      with:
+        subject-checksums: ${{ runner.temp }}/npr-release/attestation-subjects.txt
     - name: Publish Release
       shell: bash
       env:
@@ -39,6 +58,10 @@ runs:
         NPR_ARTIFACTS: ${{ runner.temp }}/npr-release
         NPR_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         NPR_TIMEZONE: ${{ inputs.timezone }}
+        NPR_ARTIFACT_ID: ${{ steps.preserve.outputs.artifact-id }}
+        NPR_ATTESTATIONS: ${{ inputs.attestations }}
+        NPR_ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
+        NPR_ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
         GH_TOKEN: ${{ github.token }}
       run: npm exec --offline -- npr release --config "$NPR_CONFIG" --version "$NPR_VERSION" --artifacts "$NPR_ARTIFACTS"
     - name: Preserve Release Artifacts

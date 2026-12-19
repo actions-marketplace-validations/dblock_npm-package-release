@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { compare, inc, valid } from "semver";
-import { numericVersion } from "./command.js";
+import { compare, inc, rcompare, valid } from "semver";
+import { isPrerelease, releaseVersion } from "./command.js";
 import { releaseChangelog, nextChangelog, changelogTemplate, meaningfulNotes } from "./changelog.js";
 import type { ChangelogTemplate } from "./changelog.js";
 import { matchingPublication } from "./package.js";
@@ -46,21 +46,26 @@ export function snapshot<State extends ReleaseState>(state: State): Readonly<Sta
     verificationOptions: Object.freeze({ ...state.verificationOptions }),
     ...(state.artifacts !== undefined || state.artifact ? { artifacts: Object.freeze(artifacts.map((item) => Object.freeze({ ...item }))) } : {}),
     ...(state.floatingTags ? { floatingTags: Object.freeze([...state.floatingTags]) } : {}),
+    ...(state.assets ? { assets: Object.freeze(state.assets.map((asset) => Object.freeze({ ...asset }))) } : {}),
     ...(state.semantic ? { semantic: semanticPlan(state.semantic) } : {}),
+    ...(state.attestation ? { attestation: Object.freeze({
+      ...state.attestation, subjects: Object.freeze(state.attestation.subjects.map((subject) => Object.freeze({ ...subject }))),
+    }) } : {}),
   });
 }
 
 export class NumericPatchVersions implements VersionPolicy {
   select(current: string, requested?: string) {
-    const version = numericVersion(requested?.trim() || current);
+    const version = releaseVersion(requested?.trim() || current);
     if (!valid(version)) throw new Error("Invalid semantic version.");
     return Object.freeze({ version });
   }
 }
 
 export class PatchDevelopment implements DevelopmentPolicy {
+  /** The next patch, or after a prerelease such as `1.2.0-rc.1`, the next prerelease, `1.2.0-rc.2`. */
   next(version: string): string {
-    const nextVersion = valid(version) && inc(version, "patch");
+    const nextVersion = valid(version) && inc(version, isPrerelease(version) ? "prerelease" : "patch");
     if (!nextVersion) throw new Error("Cannot increment the selected version.");
     return nextVersion;
   }
@@ -141,7 +146,7 @@ export class GitHubReleaseNotes implements Changelog {
 
   /** Asks GitHub to generate notes for the source, starting at the highest stable release tag it contains. */
   async generate({ cwd, commit, version, run }: ReleaseNotesSource): Promise<string> {
-    numericVersion(version);
+    releaseVersion(version);
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(commit)) throw new Error("GitHub release notes require a captured commit SHA.");
     const repository = this.repository ??
       githubRepository(JSON.parse(await readFile(resolve(cwd, "package.json"), "utf8")));
@@ -184,7 +189,8 @@ export class GitHubReleaseHost implements ReleaseHost {
   }
 
   async create(release: ReleaseIdentity, { archive, notes }: { archive: string; notes: string }) {
-    numericVersion(release.version);
+    // A prerelease is marked as one and never replaces the latest release.
+    const prerelease = isPrerelease(release.version);
     const body = (await readFile(notes, "utf8")).replaceAll("\r\n", "\n").trimEnd();
     const digest = "sha256:" + createHash("sha256").update(await readFile(archive)).digest("hex");
     const name = basename(archive);
@@ -193,7 +199,7 @@ export class GitHubReleaseHost implements ReleaseHost {
       if (!metadata) return null;
       if (metadata.tag_name !== `v${release.version}` || metadata.name !== release.version ||
         typeof metadata.body !== "string" || metadata.body.replaceAll("\r\n", "\n").trimEnd() !== body ||
-        metadata.draft !== false || metadata.prerelease !== false || !Array.isArray(metadata.assets)) {
+        metadata.draft !== false || metadata.prerelease !== prerelease || !Array.isArray(metadata.assets)) {
         throw new Error("Hosted release metadata differs; refusing to overwrite it.");
       }
       const assets = metadata.assets.filter((asset) => asset.name === name);
@@ -208,13 +214,32 @@ export class GitHubReleaseHost implements ReleaseHost {
       await this.run("gh", existing === null
         ? ["release", "create", `v${release.version}`, archive, "--repo", this.repository,
           "--verify-tag", "--title", release.version, "--notes-file", notes,
-          ...(this.latest === undefined ? [] : [`--latest=${this.latest}`])]
+          ...(prerelease ? ["--prerelease", "--latest=false"] : this.latest === undefined ? [] : [`--latest=${this.latest}`])]
         : ["release", "upload", `v${release.version}`, archive, "--repo", this.repository]);
     } catch (error) {
       if (await inspect() === true) return;
       throw error;
     }
     if (await inspect() !== true) throw new Error("Hosted release output could not be verified.");
+  }
+
+  /**
+   * Deletes the GitHub prereleases of channel `builds` beyond the newest `keep`, with their tags, never the `current`
+   * version. Builds are ordered by version, so `1.3.0-next.1` is newer than `1.2.0-next.9`. Drafts, releases that aren't
+   * prereleases, and tags that aren't builds are left alone. Returns the deleted tags, newest first.
+   */
+  async prune({ builds, keep, current }: { readonly builds: readonly string[]; readonly keep: number; readonly current: string }): Promise<string[]> {
+    if (!Number.isSafeInteger(keep) || keep < 1) throw new Error("Channel keep must be a positive integer.");
+    const confirmed = new Set(builds.filter((version) => valid(version) !== null));
+    const output = await this.run("gh", ["api", "--paginate", `repos/${this.repository}/releases?per_page=100`,
+      "--jq", ".[] | select(.prerelease and (.draft | not)) | .tag_name"]);
+    const hosted = [...new Set(output.split(/\r?\n/u).map((line) => line.trim().slice(1))
+      .filter((version) => confirmed.has(version)))].sort(rcompare);
+    const stale = hosted.slice(keep).filter((version) => version !== current);
+    for (const version of stale) {
+      await this.run("gh", ["release", "delete", `v${version}`, "--repo", this.repository, "--cleanup-tag", "--yes"]);
+    }
+    return stale.map((version) => `v${version}`);
   }
 
   private async assetDigest(asset: HostedMetadata["assets"][number]): Promise<string> {

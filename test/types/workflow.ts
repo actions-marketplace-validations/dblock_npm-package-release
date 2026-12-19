@@ -1,17 +1,19 @@
 import {
   Workflow, InitializeRelease, PrepareRelease, ValidateRelease, CommitRelease, BuildArtifact,
   PublishArtifact, release, ReleaseWorkflow,
-  LocalExecutionProvider, prepare,
+  LocalExecutionProvider, prepare, preflight,
   SemanticReleaseWorkflow, PatchDevelopment, AnalyzeSemanticRelease, InitializeSemanticRelease, KeepAChangelog, IntrideaChangelog, HookValidator,
   GitHubReleaseNotes, LifecycleHooks, MarkdownSection, GeneratedChangelog, ZipArchive, GitHubAction, NpmPackage, actionEntryPoints, buildCommitMessage,
+  Channel, ReleaseAssets, BuildAssets, ArtifactDownload, Download, DownloadFiles, ReleaseAssetDownload, UrlDownload,
 } from "../../src/index.js";
 import type {
   Step, BuiltRelease, ReleaseOptions, Changelog, PackagePublisher, ReleaseValidator, VersionPolicy, DevelopmentPolicy,
   ReleaseHost, ReleaseStore, ReleaseRepository, PackageProject, RegistryVerifier, ReleaseServices,
-  ExecutionContext, ExecutionProvider, ReleaseNotesSource,
+  ExecutionContext, ExecutionProvider, ReleaseNotesSource, ReleaseState, ReleaseAssetFile, CommittedRelease, Downloader,
   SemanticHistory, CommitAnalyzer, SemanticVersionPolicy, SemanticNotes, SemanticDecision,
   LifecycleHook, LifecycleContext,
 } from "../../src/index.js";
+import { TestGitHubDownloader, withDownloader } from "../../src/testing.js";
 
 export async function commitContract(repository: ReleaseRepository, tree: string) {
   await repository.commitRelease("0.1.2", tree);
@@ -91,6 +93,20 @@ new ReleaseWorkflow({ development: true });
 new ReleaseWorkflow({ branches: ["master", "1-stable"], distTag: "latest-1" });
 // @ts-expect-error Release branches are a list of exact names.
 new ReleaseWorkflow({ branches: "1-stable" });
+new ReleaseWorkflow({ channels: { next: new Channel(), beta: new Channel({ destinations: ["github", "npm"] }) } });
+// @ts-expect-error Channel destinations are github and npm.
+new Channel({ destinations: ["pypi"] });
+new Channel({ keep: 10 });
+// @ts-expect-error keep is a count of builds.
+new Channel({ keep: "10" });
+// @ts-expect-error Channels are Channel instances, not switches.
+new ReleaseWorkflow({ channels: { next: true } });
+void release(new ReleaseWorkflow(), { version: "next" });
+void preflight(new ReleaseWorkflow(), { version: "next" });
+export async function channelContracts(repository: ReleaseRepository, state: ReleaseState) {
+  state.channel satisfies string | undefined;
+  return repository.channelVersion?.("1.2.0", "next");
+}
 new ReleaseWorkflow();
 new ReleaseWorkflow({ changelog: new KeepAChangelog("docs/CHANGES.md"), validator: new HookValidator() });
 new ReleaseWorkflow({ changelog: new IntrideaChangelog() });
@@ -232,6 +248,40 @@ new ReleaseWorkflow({
   publisher: null,
 });
 new ZipArchive().bind({ cwd: ".", run: async () => "", env: {} }) satisfies PackageProject;
+new ReleaseWorkflow({ assets: new ReleaseAssets({ files: ["dist/*.tar.gz"], packageCommand: ["npm", "run", "package"], artifactCheckCommand: ["node", "check.js", "{artifact-directory}"] }) });
+new ReleaseAssets({ files: ["dist/*"], packageCommand: ["npm", "run", "package"], artifactCheckCommand: ["node", "check.js"] }).files satisfies readonly string[];
+// @ts-expect-error Assets are a ReleaseAssets instance, not a plain object.
+new ReleaseWorkflow({ assets: { files: ["dist/*"], packageCommand: ["npm", "run", "package"], artifactCheckCommand: ["node", "check.js"] } });
+// @ts-expect-error Commands run an argument array without a shell.
+new ReleaseAssets({ files: ["dist/*"], packageCommand: ["npm", "run", "package"], artifactCheckCommand: "node check.js" });
+new BuildAssets() satisfies Step<CommittedRelease, CommittedRelease>;
+new DownloadFiles() satisfies Step<CommittedRelease, CommittedRelease>;
+new ReleaseWorkflow({
+  download: [
+    new ArtifactDownload({ name: "binary-*", into: "release" }),
+    new ReleaseAssetDownload({ tag: "v1.0.0", name: "*.tar.gz", into: "previous" }),
+    new UrlDownload({ url: "https://example.com/tool.tar.gz", sha256: "0".repeat(64), name: "tool.tar.gz", into: "vendor" }),
+    new UrlDownload({ url: "https://example.com/tool.tar.gz", sha256: "0".repeat(64), into: "vendor" }),
+  ],
+  assets: new ReleaseAssets({ files: ["release/*"], artifactCheckCommand: ["node", "check.js"] }),
+});
+new TestGitHubDownloader().bind({ cwd: ".", run: async () => "", env: {} }) satisfies Downloader;
+void new ReleaseWorkflow(withDownloader({ download: [new ArtifactDownload({ name: "binary-*", into: "release" })] }, new TestGitHubDownloader()));
+// @ts-expect-error The downloader is not a configuration option.
+new ReleaseWorkflow({ downloader: new TestGitHubDownloader() });
+// @ts-expect-error Downloads are Download instances, not plain objects.
+new ReleaseWorkflow({ download: [{ name: "binary-*", into: "release" }] });
+// @ts-expect-error Each download needs a directory.
+new ArtifactDownload({ name: "binary-*" });
+// @ts-expect-error Download is abstract.
+new Download({ into: "release" });
+// @ts-expect-error A release asset download needs a tag.
+new ReleaseAssetDownload({ name: "*.tar.gz", into: "previous" });
+// @ts-expect-error A URL download needs a SHA-256.
+new UrlDownload({ url: "https://example.com/tool.tar.gz", into: "vendor" });
+// @ts-expect-error An artifact download takes no URL.
+new ArtifactDownload({ name: "binary-*", url: "https://example.com/tool.tar.gz", into: "release" });
+export function assetState(state: ReleaseState): readonly ReleaseAssetFile[] | undefined { return state.assets; }
 // @ts-expect-error Builds run an argument array without a shell.
 new ZipArchive({ build: "npm run build" });
 new ReleaseWorkflow({ project: new GitHubAction({ build: ["npm", "run", "build"], output: ["dist"], name: "example-action" }), publisher: null });

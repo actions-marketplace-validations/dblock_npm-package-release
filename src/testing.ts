@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import process from "node:process";
 import { Minimatch } from "minimatch";
-import { command, numericVersion } from "./command.js";
+import { command, releaseVersion } from "./command.js";
 import { LocalExecutionProvider } from "./execution.js";
+import { GitHubDownloader, LOOPBACK, TEST_DOWNLOADER } from "./download.js";
+import type { Downloader, GitHubDownloaderOptions } from "./download.js";
+
 import type {
   Command, Environment, PackagePublisher, RegistryMetadata, ReleaseHost, ReleaseIdentity, ReleaseOptions,
 } from "./contracts.js";
+export type { Downloader, DownloaderContext, GitHubDownloaderOptions } from "./download.js";
 
 function isolatedEnvironment(home: string): Environment {
   const env: Record<string, string | undefined> = Object.fromEntries(Object.keys(process.env).map((key) => [key, undefined]));
@@ -23,7 +27,7 @@ function isolatedEnvironment(home: string): Environment {
 }
 
 function packagePath(directory: string, name: string, version: string): string {
-  numericVersion(version);
+  releaseVersion(version);
   if (typeof name !== "string" || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/u.test(name)) {
     throw new Error("Invalid test package name.");
   }
@@ -92,14 +96,47 @@ export class TestPublisher implements PackagePublisher {
   }
 }
 
+/** A `GitHubDownloader` that also allows plain HTTP to loopback addresses, for a local test server. */
+export class TestGitHubDownloader extends GitHubDownloader {
+  constructor(options: GitHubDownloaderOptions = {}) {
+    super(options, LOOPBACK);
+  }
+}
+
+/**
+ * A copy of a configuration whose downloads and prepublication check use `downloader`, such as a `TestGitHubDownloader`
+ * for a local server, instead of GitHub. There is no configuration key for it; releases always download from GitHub.
+ */
+export function withDownloader<Config extends object>(config: Config, downloader: Downloader): Config {
+  if (!downloader || typeof downloader !== "object" || typeof downloader.artifacts !== "function" ||
+    typeof downloader.releaseAssets !== "function" || typeof downloader.url !== "function") {
+    throw new Error("A test downloader must implement artifacts, releaseAssets, and url.");
+  }
+  return { ...config, [TEST_DOWNLOADER]: downloader };
+}
+
 export class TestReleaseHost implements ReleaseHost {
   private readonly failure?: string;
   constructor(readonly directory: string, { failure }: { readonly failure?: string } = {}) { this.failure = failure; }
 
   archive(name: string, version: string): string { return packagePath(this.directory, name, version); }
 
+  /** The retained copy of a file other than the npm tarball, such as a zip or a release asset. */
+  asset(name: string, version: string, filename: string): string {
+    if (typeof filename !== "string" || !filename || filename === "." || filename === ".." || /[/\\:\0]/u.test(filename)) {
+      throw new Error("Invalid test asset filename.");
+    }
+    return join(packagePath(this.directory, name, version).replace(/\.tgz$/u, ""), filename);
+  }
+
   async create(identity: ReleaseIdentity, { archive, notes }: { archive: string; notes: string }): Promise<void> {
     const bytes = await readFile(archive);
+    // Only the npm tarball that `npm pack` names after the package is an archive; other files are stored unchanged.
+    if (basename(archive) !== `${identity.name.replace(/^@/u, "").replace("/", "-")}-${identity.version}.tgz`) {
+      await readFile(notes, "utf8");
+      await retain(this.asset(identity.name, identity.version, basename(archive)), bytes, this.failure);
+      return;
+    }
     const metadata = await archiveMetadata(archive, bytes);
     if (metadata.name !== identity.name || metadata.version !== identity.version) throw new Error("Test hosting identity differs.");
     await readFile(notes, "utf8");

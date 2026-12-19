@@ -20,13 +20,13 @@ Pass service instances to `ReleaseWorkflow(options)` or `InitializeRelease(optio
 
 | Service | Interface | Default and Alternatives |
 | --- | --- | --- |
-| `repository` | `ReleaseRepository` | `Git`, with trusted staging, atomic release pushes, ref verification, and optional [floating tag](usage.md#floating-tags) methods. |
+| `repository` | `ReleaseRepository` | `Git`, with trusted staging, atomic release pushes, ref verification, optional [floating tag](usage.md#floating-tags) methods, and an optional `releaseNotes(version)` that reads [generated notes](changelogs.md#github-release-notes) from a release tag. |
 | `project` | `PackageProject` | `NpmPackage`; [`ZipArchive`](usage.md#zip-archives) for a reproducible zip of a build directory; [`GitHubAction`](usage.md#github-actions-releases) for a build commit tagged on top of the release commit. |
 | `publisher` | `PackagePublisher` | `NpmPackage`, with checksum reconciliation and exact-archive publication, under `latest` or the [patch branch](usage.md#patch-branches) dist-tag; `null` for [releases without a registry](usage.md#releases-without-a-registry). |
 | `changelog` | `Changelog` | `KeepAChangelog`; `IntrideaChangelog`, [`GitHubReleaseNotes`](changelogs.md#github-release-notes), a custom class, or `null` to skip built-in notes. A changelog with `generate` produces notes once before edits; see [Changelog Templates](changelogs.md#github-release-notes). |
 | `versions` | `VersionPolicy` | `NumericPatchVersions`, selecting the requested or current version. |
 | `development` | `DevelopmentPolicy` | `PatchDevelopment`, choosing the next patch; `null` for no next-development commit (the `SemanticReleaseWorkflow` default). |
-| `host` | `ReleaseHost` | `GitHubReleaseHost`, not marked latest on a [patch branch](usage.md#patch-branches), or `null` to skip hosting. |
+| `host` | `ReleaseHost` | `GitHubReleaseHost`, not marked latest on a [patch branch](usage.md#patch-branches), or `null` to skip hosting. A channel with `keep` needs a host with `prune`, and a `repository` with the optional `channelBuilds`. |
 | `validator` | `ReleaseValidator` | `HookValidator`, running validation hooks or npm tests and lint. |
 | `store` | `ReleaseStore` | `DirectoryReleaseStore`, writing diagnostic `release.json` to the recovery directory. |
 | `verifier` | `RegistryVerifier` | `RegistryVisibility`, bounded lookups against the selected publisher; `null` when `publisher` is `null`. |
@@ -63,7 +63,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   Workflow, ReleaseObserver, InitializeRelease, PrepareRelease, ValidateRelease,
-  CommitRelease, BuildArtifact, PublishArtifact, PushRelease, CreateHostedRelease,
+  CommitRelease, BuildArtifact, VerifyPreservedRelease, RecordAttestation, PublishArtifact, PushRelease, CreateHostedRelease,
   PrepareNextVersion, VerifyRelease,
 } from "npm-package-release";
 
@@ -89,6 +89,8 @@ const preparation = Workflow.start(new ReleaseObserver())
   .then(new CheckArchiveSize());
 
 const publication = preparation
+  .then(new VerifyPreservedRelease())
+  .then(new RecordAttestation())
   .then(new PublishArtifact())
   .then(new PushRelease())
   .then(new CreateHostedRelease())
@@ -116,7 +118,7 @@ In TypeScript, declare `class CheckArchiveSize implements Step<BuiltRelease, Bui
 
 ### Ordering and Safety
 
-Custom workflows may add, replace, omit, or reorder compatible steps. For example, `VerifyRelease` accepts pushed, hosted, or next-development records, so hosting and next-development can be omitted. The standard workflows add `MoveFloatingTags` after `CreateHostedRelease` only when `floatingTags` is configured, and `PrepareNextVersion` only when `development` is not `null`.
+Custom workflows may add, replace, omit, or reorder compatible steps. For example, `VerifyRelease` accepts pushed, hosted, or next-development records, so hosting and next-development can be omitted. The standard workflows add `DownloadFiles` after `CommitRelease` only when `download` is configured, `BuildAssets` before `BuildArtifact` only when `assets` is configured, `MoveFloatingTags` after `CreateHostedRelease` only when `floatingTags` is configured, `PruneChannelBuilds` after them only when a [channel](usage.md#pre-release-channels) sets `keep`, and `PrepareNextVersion` only when `development` is not `null`. `PrepareNextVersion` passes a [channel build](usage.md#pre-release-channels) through unchanged.
 
 Types describe data dependencies only; a custom workflow owns any safety guarantee it bypasses. See [DESIGN.md](../DESIGN.md#composition-boundaries).
 

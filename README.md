@@ -13,7 +13,7 @@ Implements [Releases as Code](https://code.dblock.org/2026/11/12/releases-as-cod
 Requires Node.js 22.14+ and npm 11.5.1+; the release workflow defaults to Node.js 26 and npm 12.
 
 ```sh
-npm install --save-dev --save-exact npm-package-release@0.6.0
+npm install --save-dev --save-exact npm-package-release@0.7.0
 ```
 
 The CLI is `npr`; do not install the unrelated npm package named `npr`.
@@ -45,17 +45,18 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Optional numeric release version.
+        description: Optional release version.
         type: string
         required: false
 
 permissions:
+  actions: read
   contents: write
   id-token: write
 
 jobs:
   release:
-    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.6.0
+    uses: dblock/npm-package-release/.github/workflows/release.yml@v0.7.0
     with:
       version: ${{ inputs.version }}
 ```
